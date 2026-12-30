@@ -164,6 +164,19 @@ class FastAPIMCP:
             ``"operation_id"`` reproduces its ``list_notes_notes_get``-style
             names. Ignored in ``graphql``/``progressive`` (no tool per
             route). An unknown value fails at construction.
+        max_selection_depth: ``tools`` mode only — how many nested object
+            levels the default ``fields`` selection expands below the
+            field. ``None`` (default) derives it per tool from ``max_depth``
+            and the tool's domain depth so the generated document always
+            fits the depth guard. A type deeper than the budget is never
+            returned partially: the call is refused with a message naming
+            ``fields``, ``max_selection_depth`` and ``max_depth`` (and the
+            tool's ``fields`` argument is advertised as required). A
+            recursive type is not a cut — its default selection expands
+            one level of scalar subfields, and the route returns the whole
+            subtree (the shape repeats to the data's depth). The
+            output/input schema walks use the same budget and describe a
+            capped object as such instead of as an unconstrained object.
     """
 
     def __init__(
@@ -187,7 +200,12 @@ class FastAPIMCP:
         document_cache_size: int = 128,
         selective_auth: bool = False,
         name_from: NameFrom = "function",
+        max_selection_depth: int | None = None,
     ) -> None:
+        if max_selection_depth is not None and max_selection_depth < 1:
+            raise GQLMCPConfigError(
+                f"max_selection_depth must be >= 1, got {max_selection_depth}"
+            )
         if selective_auth and auth is None:
             raise GQLMCPConfigError(
                 "selective_auth requires auth=... — there is no provider to issue "
@@ -200,6 +218,7 @@ class FastAPIMCP:
 
         self._name_from = name_from
         tool_name_strategy(name_from)  # raises on an unknown value
+        self._max_selection_depth = max_selection_depth
         self._mode = mode
         self._instructions = instructions
         self._progressive_threshold = progressive_threshold
@@ -303,7 +322,13 @@ class FastAPIMCP:
 
             # One plan for the gate's protected-name set and registration.
             plan = plan_route_tools(self._handler, name_from=self._name_from)
-            register_route_tools(mcp, self._handler, allow_mutation=allow_mutation, plan=plan)
+            register_route_tools(
+                mcp,
+                self._handler,
+                allow_mutation=allow_mutation,
+                plan=plan,
+                max_selection_depth=self._max_selection_depth,
+            )
         elif self._resolved_mode == "progressive":
             from fastapi_mcp_neo.mcp.progressive_tools import register_progressive_tools
 

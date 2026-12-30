@@ -413,6 +413,18 @@ graphql_query:                                    get_stats()          (parallel
             get_stats { total } } }
 ```
 
+**`fields` in `tools` mode.** Omit it and the tool selects the route's
+whole type — every nested object level up to a budget derived from
+`max_depth` (so the generated document always fits the depth guard), and
+recursive types as one level of scalar subfields (`children { id }`),
+which makes the route return the whole subtree. A type deeper than the
+budget is **never returned partially**: the call is refused with a message
+naming `fields`, `max_selection_depth` and `max_depth`, and the tool's
+`fields` argument is advertised as required. `max_selection_depth` sets the
+budget explicitly (object levels below the field); the input and output
+schemas follow it, describing a capped object as such rather than as an
+unconstrained `object`.
+
 **Pick by how you control access** — that is the real axis:
 
 - **`tools` — control by operation.** The client approves and gates each

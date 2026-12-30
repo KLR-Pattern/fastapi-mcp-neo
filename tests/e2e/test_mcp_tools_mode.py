@@ -8,12 +8,14 @@ include-filter narrowing.
 """
 
 
+from typing import Any
+
 import pytest
 from fastapi import FastAPI
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
-from fastapi_mcp_neo import FastAPIMCP
+from fastapi_mcp_neo import FastAPIMCP, GQLMCPConfigError
 from tests.support.apps import users_app
 
 
@@ -217,7 +219,9 @@ class TestSchemaEdges:
         async def deep(payload: DeepIn) -> bool:
             return True
 
-        return FastAPIMCP(app, name="edges", mode="tools")
+        # explicit budget: this class pins the cap MECHANICS; the default
+        # budget (derived from max_depth) is covered in TestDefaultSelectionDepth
+        return FastAPIMCP(app, name="edges", mode="tools", max_selection_depth=3)
 
     async def test_enum_arg_enum_field_literal_scalar(self, edges_mcp):
         """Enum -> GraphQLEnumType (values in the schema); Literal -> its
@@ -255,23 +259,26 @@ class TestSchemaEdges:
         one = payload["properties"]["one"]
         two = one["properties"]["two"]
         three = two["properties"]["three"]
-        assert three == {"type": "object"}  # capped: no properties below
+        assert three["type"] == "object" and "properties" not in three  # capped
+        assert "fields" in three["description"]  # and says so, not a bare object
         # nullable list items inside a body model carry the null-union
         nums = two["properties"]["nums"]  # nullable-with-default: union wrap
         assert nums["anyOf"][0]["items"] == {
             "anyOf": [{"type": "integer"}, {"type": "null"}]
         }
 
-    async def test_default_full_selection_walk_caps(self, edges_mcp):
-        """Calling without `fields` walks the default full selection, which
-        omits object fields past the depth cap instead of recursing."""
+    async def test_default_selection_refuses_when_the_cap_cuts_a_field(self, edges_mcp):
+        """A default selection the cap would cut is never returned partial:
+        the call is refused and names the remedy (issue #18)."""
         async with Client(edges_mcp.mcp) as client:
-            r = await client.call_tool("search", {})
-        one = r.structured_content["data"]["one"]
-        # the default selection OMITS object fields past the depth cap
-        # (a bare object field would be an invalid document); leaves stay
-        assert "three" not in one["two"]
-        assert one["two"]["nums"] == []
+            tools = {t.name: t for t in await client.list_tools()}
+            assert "fields" in tools["search"].inputSchema["required"]
+            with pytest.raises(ToolError, match="deeper than the default selection"):
+                await client.call_tool("search", {})
+        # explicit fields still reach the depth
+        async with Client(edges_mcp.mcp) as client:
+            r = await client.call_tool("search", {"fields": "{ one { two { three { v } } } }"})
+        assert r.structured_content["data"]["one"]["two"]["three"] == {"v": 1}
 
     async def test_list_enum_json_args(self, edges_mcp):
         async with Client(edges_mcp.mcp) as client:
@@ -298,7 +305,8 @@ class TestSchemaEdges:
         one = data["properties"]["one"]
         two = one["properties"]["two"]
         three = two["properties"]["three"]
-        assert three == {"type": "object"}  # capped: no properties below
+        assert three["type"] == "object" and "properties" not in three  # capped
+        assert "fields" in three["description"]
 
 
 class TestMultiSegmentTags:
@@ -358,7 +366,8 @@ class TestEmptySelectionCap:
     """Regression (review #5): an all-capped selection level used to
     yield a truthy-but-invalid "{  }" at ANY nesting depth. Now: empty
     levels are omitted by their parent; a type with no default selection
-    at all marks `fields` required and explains itself on call."""
+    at all marks `fields` required and explains itself on call. Since #18
+    a type the cap merely CUTS is refused too — never returned partial."""
 
     @pytest.fixture
     def cap_mcp(self):
@@ -390,14 +399,21 @@ class TestEmptySelectionCap:
         async def chain() -> Root2:
             return Root2(mid=Mid(d=Deep(dd=Deeper(v=9))))
 
-        return FastAPIMCP(app, name="cap", mode="tools")
+        return FastAPIMCP(app, name="cap", mode="tools", max_selection_depth=3)
 
-    async def test_mid_level_all_capped_is_omitted_not_invalid(self, cap_mcp):
+    async def test_cut_type_is_refused_not_returned_partial(self, cap_mcp):
+        """`mixed` has a valid leaf (`val`) and a chain the cap cuts (`mid`):
+        the old default selection returned `{ val }` and dropped `mid`
+        silently. Now the call is refused; explicit fields still work."""
         async with Client(cap_mcp.mcp) as client:
-            r = await client.call_tool("mixed", {})
-        # 'mid' silently vanished into "{  }" before; now it is simply
-        # omitted from the default selection and the call succeeds
-        assert r.structured_content == {"data": {"val": 1}}
+            tools = {t.name: t for t in await client.list_tools()}
+            assert "fields" in tools["mixed"].inputSchema["required"]
+            with pytest.raises(ToolError, match="partial payload"):
+                await client.call_tool("mixed", {})
+            r = await client.call_tool(
+                "mixed", {"fields": "{ val mid { d { dd { v } } } }"}
+            )
+        assert r.structured_content == {"data": {"val": 1, "mid": {"d": {"dd": {"v": 9}}}}}
 
     async def test_no_default_selection_requires_fields(self, cap_mcp):
         async with Client(cap_mcp.mcp) as client:
@@ -743,3 +759,102 @@ class TestToolNames:
         mcp = FastAPIMCP(self._app(), name="by-fn", mode="tools")
         async with Client(mcp.mcp) as client:
             assert {t.name for t in await client.list_tools()} == {"list_users", "me"}
+
+
+class TestDefaultSelectionDepth:
+    """Issue #18: the default `fields` selection used to stop at a hard-coded
+    depth of 3 and silently drop deeper fields (and recursive fields
+    entirely). Now its budget is derived from `max_depth` per tool, a cut
+    type is refused instead of returned partial, and a recursive type
+    expands one level of scalar subfields so the route returns the whole
+    subtree."""
+
+    @staticmethod
+    def _deep_app(levels: int):
+        from pydantic import BaseModel
+
+        # LevelN { v: int, next: Level(N-1) } … Level1 { v: int }
+        ns: dict[str, type] = {}
+        for n in range(1, levels + 1):
+            fields: dict[str, Any] = {"v": int}
+            if n > 1:
+                fields["next"] = ns[f"Level{n - 1}"]
+            ns[f"Level{n}"] = type(f"Level{n}", (BaseModel,), {"__annotations__": fields})
+        Root = ns[f"Level{levels}"]
+        app = FastAPI()
+
+        def _value(n: int):
+            return {"v": n} if n == 1 else {"v": n, "next": _value(n - 1)}
+
+        @app.get("/deep", response_model=Root, tags=["d"])
+        async def deep() -> Root:
+            return _value(levels)
+
+        return app, _value
+
+    async def test_four_levels_come_back_complete_by_default(self):
+        app, value = self._deep_app(4)
+        mcp = FastAPIMCP(app, name="deep", mode="tools")
+        async with Client(mcp.mcp) as client:
+            r = await client.call_tool("deep", {})
+            assert r.structured_content == {"data": value(4)}
+            # the advertised output schema is complete too (data is nullable-wrapped)
+            schema = {t.name: t for t in await client.list_tools()}["deep"].outputSchema
+            data = schema["properties"]["data"]["anyOf"][0]
+            lvl3 = data["properties"]["next"]["properties"]["next"]["properties"]
+            assert "next" in lvl3, "level 4 must be advertised, not collapsed to an object"
+
+    async def test_budget_fits_the_depth_guard_by_default(self):
+        """max_depth=10, one domain level: the document is {d { deep { … }}},
+        so 8 object levels fit. 8 come back complete; 9 are refused — never
+        a document the guard would reject, never a partial payload."""
+        app, value = self._deep_app(8)
+        mcp = FastAPIMCP(app, name="eight", mode="tools", max_depth=10)
+        async with Client(mcp.mcp) as client:
+            assert (await client.call_tool("deep", {})).structured_content == {"data": value(8)}
+        app9, _ = self._deep_app(9)
+        mcp9 = FastAPIMCP(app9, name="nine", mode="tools", max_depth=10)
+        async with Client(mcp9.mcp) as client:
+            with pytest.raises(ToolError, match="deeper than the default selection expands \\(8"):
+                await client.call_tool("deep", {})
+
+    async def test_explicit_budget_is_honoured_and_validated(self):
+        app, value = self._deep_app(4)
+        mcp = FastAPIMCP(app, name="two", mode="tools", max_selection_depth=2)
+        async with Client(mcp.mcp) as client:
+            with pytest.raises(ToolError, match="\\(2 object level"):
+                await client.call_tool("deep", {})
+            r = await client.call_tool("deep", {"fields": "{ v next { v next { v next { v } } } }"})
+            assert r.structured_content == {"data": value(4)}
+        with pytest.raises(GQLMCPConfigError, match="max_selection_depth must be >= 1"):
+            FastAPIMCP(app, name="zero", mode="tools", max_selection_depth=0)
+
+    async def test_recursive_type_returns_the_whole_subtree(self):
+        from pydantic import BaseModel
+
+        class Node(BaseModel):
+            id: int
+            children: "list[Node]" = []
+
+        Node.model_rebuild()
+        app = FastAPI()
+
+        @app.get("/tree", response_model=Node, tags=["t"])
+        async def tree() -> Node:
+            return Node(id=1, children=[Node(id=2, children=[Node(id=3)])])
+
+        mcp = FastAPIMCP(app, name="tree", mode="tools")
+        async with Client(mcp.mcp) as client:
+            # before #18 the default selection was `{ id }`: `children` vanished
+            r = await client.call_tool("tree", {})
+            assert r.structured_content == {
+                "data": {"id": 1, "children": [{"id": 2, "children": [{"id": 3, "children": []}]}]}
+            }
+            schema = {t.name: t for t in await client.list_tools()}["tree"].outputSchema
+            data = schema["properties"]["data"]["anyOf"][0]
+            child = data["properties"]["children"]["items"]
+            assert child["description"].startswith("recursive type")
+
+    def test_ignored_outside_tools_mode(self):
+        app, _ = self._deep_app(3)
+        FastAPIMCP(app, mode="graphql", max_selection_depth=1)  # no error, no effect

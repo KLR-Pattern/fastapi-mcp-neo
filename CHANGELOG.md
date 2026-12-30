@@ -42,6 +42,24 @@
   at construction. fastapi_mcp migration: `"operation_id"` reproduces its
   `list_notes_notes_get`-style tool names.
 
+### Fixed
+
+- **Tools mode's default `fields` selection no longer drops deep or
+  recursive fields silently (#18).** The default selection used to stop at a
+  hard-coded depth of 3 and simply omit object fields beyond it: a 4-level
+  model came back as `{id, l2: {name}}` with `l3.l4.v` gone and no error, and
+  a recursive model lost its recursive field entirely (`{id}` for a tree).
+  Now each tool's default-selection budget is derived from `max_depth` and
+  the tool's domain depth (so the generated document always fits the depth
+  guard; `max_selection_depth` sets it explicitly), a NON-recursive type the
+  budget would cut is refused — a tool error naming `fields`,
+  `max_selection_depth` and `max_depth`, with `fields` advertised as
+  required — instead of returned partial, and a recursive type expands one
+  level of scalar subfields (`children { id }`) so the route returns the
+  whole subtree. The input/output schema walks use the same budget and
+  describe a capped object as such instead of as an unconstrained `object`.
+  `Handler.max_depth` is now a public property.
+
 ## 0.19.0 (2026-10-25)
 
 ### Fixed

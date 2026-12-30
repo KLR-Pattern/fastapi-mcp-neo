@@ -52,11 +52,16 @@ logger = logging.getLogger(__name__)
 # same distinction graphql mode makes between $x unset and $x: null).
 _UNSET: Any = object()
 
-# Selection/JSON-Schema walk caps: past this object depth and past one
-# repetition of a recursive type, nested object fields are omitted (a
-# default-selection convenience, not a contract — the agent can select
-# deeper explicitly via ``fields``).
-_MAX_WALK_DEPTH = 3
+# Selection/JSON-Schema walk cap when no depth budget can be derived (the
+# handler's max_depth is None). With a max_depth, each tool's cap is
+# derived from it — see plan_route_tools — so the default selection it
+# generates always fits the document depth guard.
+_FALLBACK_WALK_DEPTH = 10
+
+# JSON-Schema fragment for an object the walk stopped at. Never bare: a bare
+# {"type": "object"} reads as "any object" and hides that structure exists.
+_CAPPED_OBJECT = "object deeper than the schema walk; select it explicitly via `fields`"
+_RECURSIVE_OBJECT = "recursive type: the shape above repeats to the data's depth"
 
 _PY_SCALARS = {"Int": "int", "Float": "float", "String": "str", "Boolean": "bool", "ID": "str"}
 _JSON_SCALARS = {
@@ -90,28 +95,75 @@ def _py_annotation(t: GraphQLType, nullable: bool) -> str:
     return ann if not nullable else f"{ann} | None"
 
 
-def _full_selection(t: GraphQLType, depth: int = 0, seen: frozenset[str] = frozenset()) -> str:
-    """Default selection: every field, down to the walk caps."""
+def _scalar_shape(t: GraphQLObjectType) -> str:
+    """Selection of a type's non-object fields only — the one legal way to
+    select a recursive type one level deep. Empty when the type has no
+    scalar leaf (a pure object cycle: unselectable at any depth)."""
+    leaves = [
+        fname
+        for fname, f in t.fields.items()
+        if not isinstance(_unwrap(f.type), GraphQLObjectType)
+    ]
+    return "{ " + " ".join(leaves) + " }" if leaves else ""
+
+
+def _full_selection(
+    t: GraphQLType,
+    depth: int = 0,
+    seen: frozenset[str] = frozenset(),
+    max_depth: int = _FALLBACK_WALK_DEPTH,
+) -> tuple[str, bool]:
+    """Default selection: every field, down to ``max_depth``.
+
+    Returns ``(selection, complete)``. ``complete`` is False when a
+    NON-recursive object was cut by the depth cap: the caller must then
+    refuse the call rather than return a partial payload silently (the
+    whole point of #18). A recursive repeat is not a cut — it expands one
+    level of scalar subfields, which makes the route return the whole
+    subtree (the selection shape repeats to the data's depth)."""
     base = _unwrap(t)
     if not isinstance(base, GraphQLObjectType):
-        return ""
-    if depth >= _MAX_WALK_DEPTH or base.name in seen:
-        return ""  # empty selection => caller omits the object field
+        return "", True
+    if base.name in seen:
+        return _scalar_shape(base), True
+    if depth >= max_depth:
+        return "", False
     parts = []
+    complete = True
     for fname, f in base.fields.items():
-        sel = _full_selection(f.type, depth + 1, seen | {base.name})
+        sel, ok = _full_selection(f.type, depth + 1, seen | {base.name}, max_depth)
+        complete = complete and ok  # a cut below makes this level partial too
         if sel:
             parts.append(f"{fname} {sel}")
         elif not isinstance(_unwrap(f.type), GraphQLObjectType):
             parts.append(fname)  # leaf: scalar/list/enum, no selection needed
-        # else: object field at the depth cap (or recursive repeat) — a
-        # bare object field would be an invalid document; omit it (the
-        # agent can select it explicitly via `fields`)
+        # else: object omitted (only the recursive-repeat-with-no-scalar case
+        # reaches here with ok=True: unselectable at any depth)
     #
     # Empty parts => "" too: an all-capped level has no valid selection,
     # so the parent omits this object like any other capped one (a
     # truthy "{  }" here used to embed an invalid empty selection set).
-    return "{ " + " ".join(parts) + " }" if parts else ""
+    return ("{ " + " ".join(parts) + " }" if parts else ""), complete
+
+
+def _selection_budget(
+    handler: RouterGraphQLHandler,
+    domain_path: tuple[str, ...],
+    max_selection_depth: int | None,
+) -> int:
+    """Object levels the default selection may expand below the field.
+
+    Explicit ``max_selection_depth`` is used as given. Otherwise the budget
+    is what keeps the generated document inside the depth guard: the
+    document is ``{ domain… { field { level 1 { … } } } }``, the guard counts
+    the root selection set as depth 1, so N object levels fit iff
+    ``N + 1 + len(domain_path) <= max_depth``. Without a ``max_depth`` the
+    fallback constant applies."""
+    if max_selection_depth is not None:
+        return max_selection_depth
+    if handler.max_depth is None:
+        return _FALLBACK_WALK_DEPTH
+    return max(handler.max_depth - 1 - len(domain_path), 1)
 
 
 def _null_union(schema: dict[str, Any]) -> dict[str, Any]:
@@ -120,16 +172,19 @@ def _null_union(schema: dict[str, Any]) -> dict[str, Any]:
 
 
 def _json_schema(
-    t: GraphQLType, depth: int = 0, seen: frozenset[str] = frozenset()
+    t: GraphQLType,
+    depth: int = 0,
+    seen: frozenset[str] = frozenset(),
+    max_depth: int = _FALLBACK_WALK_DEPTH,
 ) -> dict[str, Any]:
     """GraphQL output type -> JSON Schema (the tool's output_schema)."""
     if is_list_type(t):
-        items = _json_schema(t.of_type, depth, seen)
+        items = _json_schema(t.of_type, depth, seen, max_depth)
         if not is_non_null_type(t.of_type):
             items = _null_union(items)
         return {"type": "array", "items": items}
     if is_non_null_type(t):
-        return _json_schema(t.of_type, depth, seen)
+        return _json_schema(t.of_type, depth, seen, max_depth)
     if isinstance(t, GraphQLEnumType):
         return {"type": "string", "enum": list(t.values.keys())}
     if isinstance(t, GraphQLScalarType):
@@ -137,11 +192,13 @@ def _json_schema(
             return {}  # any JSON
         return {"type": _JSON_SCALARS.get(t.name, "string")}
     if isinstance(t, GraphQLObjectType):
-        if depth >= _MAX_WALK_DEPTH or t.name in seen:
-            return {"type": "object"}
+        if t.name in seen:
+            return {"type": "object", "description": _RECURSIVE_OBJECT}
+        if depth >= max_depth:
+            return {"type": "object", "description": _CAPPED_OBJECT}
         props: dict[str, Any] = {}
         for fname, f in t.fields.items():
-            schema = _json_schema(f.type, depth + 1, seen | {t.name})
+            schema = _json_schema(f.type, depth + 1, seen | {t.name}, max_depth)
             if not is_non_null_type(f.type):
                 schema = _null_union(schema)
             props[fname] = schema
@@ -153,7 +210,10 @@ def _json_schema(
 
 
 def _input_json_schema(
-    t: GraphQLType, depth: int = 0, seen: frozenset[str] = frozenset()
+    t: GraphQLType,
+    depth: int = 0,
+    seen: frozenset[str] = frozenset(),
+    max_depth: int = _FALLBACK_WALK_DEPTH,
 ) -> dict[str, Any]:
     """GraphQL argument type -> JSON Schema for the tool's input.
 
@@ -161,12 +221,12 @@ def _input_json_schema(
     fields carry properties and requiredness, so body parameters stay
     typed (the signature's dict is only the execution vessel)."""
     if is_list_type(t):
-        items = _input_json_schema(t.of_type, depth, seen)
+        items = _input_json_schema(t.of_type, depth, seen, max_depth)
         if not is_non_null_type(t.of_type):
             items = _null_union(items)
         return {"type": "array", "items": items}
     if is_non_null_type(t):
-        return _input_json_schema(t.of_type, depth, seen)
+        return _input_json_schema(t.of_type, depth, seen, max_depth)
     if isinstance(t, GraphQLEnumType):
         return {"type": "string", "enum": list(t.values.keys())}
     if isinstance(t, GraphQLScalarType):
@@ -174,12 +234,14 @@ def _input_json_schema(
             return {}
         return {"type": _JSON_SCALARS.get(t.name, "string")}
     if isinstance(t, GraphQLInputObjectType):
-        if depth >= _MAX_WALK_DEPTH or t.name in seen:
-            return {"type": "object"}
+        if t.name in seen:
+            return {"type": "object", "description": _RECURSIVE_OBJECT}
+        if depth >= max_depth:
+            return {"type": "object", "description": _CAPPED_OBJECT}
         props: dict[str, Any] = {}
         required: list[str] = []
         for fname, f in t.fields.items():
-            schema = _input_json_schema(f.type, depth + 1, seen | {t.name})
+            schema = _input_json_schema(f.type, depth + 1, seen | {t.name}, max_depth)
             has_default = f.default_value is not Undefined
             if is_non_null_type(f.type) and not has_default:
                 required.append(fname)
@@ -203,6 +265,7 @@ def _register_field_tool(
     field: Any,
     field_name: str,
     is_mutation: bool,
+    max_depth: int,
     tool_name: str | None = None,
 ) -> None:
     from fastmcp.tools import FunctionTool
@@ -213,13 +276,18 @@ def _register_field_tool(
     close = "}" * len(domain_path)
     # Immutable-schema-derived: compute once, close over it (review #9 —
     # this used to re-walk the type graph on every tool call).
-    default_selection = _full_selection(field.type)
+    default_selection, complete = _full_selection(field.type, max_depth=max_depth)
     needs_selection = isinstance(_unwrap(field.type), GraphQLObjectType)
     # An object type whose every field chain hits the depth cap has no
     # valid default selection — such tools REQUIRE a `fields` argument
     # (marked required in the input schema) instead of failing at call
     # time with an opaque syntax error.
     requires_fields = needs_selection and not default_selection
+    # A type deeper than the budget has a PARTIAL default selection. Returning
+    # it would silently drop the deeper fields — refuse instead, with the
+    # same `fields` remedy plus the knobs that raise the budget.
+    incomplete_default = needs_selection and not complete
+    fields_required = requires_fields or incomplete_default
 
     async def run(payload: dict[str, Any], *, fields: str | None = None) -> dict[str, Any]:
         from fastmcp.exceptions import ToolError
@@ -246,6 +314,14 @@ def _register_field_tool(
                 "this route's type has no fields within the selection "
                 f"depth cap — pass `{proj_name}`, e.g. "
                 "`{ <nested fields> }`"
+            )
+        if not selection and incomplete_default:
+            raise ToolError(
+                f"this route's type is deeper than the default selection "
+                f"expands ({max_depth} object level(s)): omitting "
+                f"`{proj_name}` would return a partial payload. Pass "
+                f"`{proj_name}` with the nested fields you need, or raise "
+                "max_selection_depth / max_depth on FastAPIMCP."
             )
         if not selection:
             selection = default_selection
@@ -309,7 +385,7 @@ def _register_field_tool(
 
     # MCP spec: output schemas must be object types — wrap the field's type
     # in the {"data": ...} envelope every route tool returns on success.
-    data_schema = _json_schema(field.type)
+    data_schema = _json_schema(field.type, max_depth=max_depth)
     if not is_non_null_type(field.type):
         data_schema = _null_union(data_schema)
     output_schema = {
@@ -333,7 +409,7 @@ def _register_field_tool(
     required_names: list[str] = []
     for arg_name in arg_names:
         arg = field.args[arg_name]
-        schema = _input_json_schema(arg.type)
+        schema = _input_json_schema(arg.type, max_depth=max_depth)
         has_default = arg.default_value is not Undefined
         if is_non_null_type(arg.type) and not has_default:
             required_names.append(arg_name)
@@ -343,7 +419,7 @@ def _register_field_tool(
                 schema["default"] = arg.default_value
         properties[arg_name] = schema
     input_schema: dict[str, Any] = {"type": "object", "properties": properties}
-    if requires_fields:
+    if fields_required:
         required_names.append(proj_name)
     if required_names:
         input_schema["required"] = required_names
@@ -561,12 +637,15 @@ def register_route_tools(
     *,
     allow_mutation: bool = False,
     plan: ToolPlan | None = None,
+    max_selection_depth: int | None = None,
 ) -> int:
     """Register one tool per route — the whole toolset of tools mode.
 
     ``plan`` (from ``plan_route_tools``) skips re-planning when the caller
-    already resolved names (selective auth does). Returns the number of
-    tools registered."""
+    already resolved names (selective auth does). ``max_selection_depth``
+    is each tool's default-selection budget; ``None`` derives it from the
+    handler's ``max_depth`` and the tool's domain depth. Returns the number
+    of tools registered."""
     if plan is None:
         plan = plan_route_tools(handler)
     for route, field, domain_path, tool_name in plan:
@@ -577,6 +656,7 @@ def register_route_tools(
             field=field,
             field_name=route.field_name,
             is_mutation=route.is_mutation,
+            max_depth=_selection_budget(handler, domain_path, max_selection_depth),
             tool_name=tool_name,
         )
     return len(plan)

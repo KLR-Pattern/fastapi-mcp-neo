@@ -153,6 +153,13 @@ class RouterGraphQLHandler:
         return self._invoker
 
     @property
+    def max_depth(self) -> int | None:
+        """Document selection-set nesting the depth guard accepts (``None``:
+        disabled). Tools mode derives each default selection's budget from
+        it, so generated documents always fit."""
+        return self._max_depth
+
+    @property
     def passthrough_headers(self) -> tuple[str, ...]:
         """Lowercased header names callers may forward (default: authorization only)."""
         return self._passthrough_headers
