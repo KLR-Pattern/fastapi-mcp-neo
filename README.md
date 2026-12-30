@@ -730,6 +730,45 @@ routes at the app root (for reusing an IdP app whose registered callback
 lives there). The bridge itself still verifies nothing. Full wired flow:
 [examples/notes_oauth](./examples/notes_oauth/).
 
+### Selective authentication
+
+`auth=` is all-or-nothing: with a provider attached, even `initialize` and
+`tools/list` need a token, so anonymous discovery is impossible. Many apps
+want the mix — public routes anyone may call, protected routes behind the
+OAuth flow — and `selective_auth=True` gives exactly that: the provider's
+OAuth routes and discovery metadata stay, but its 401 challenge is issued
+**only for calls that touch a protected route**. `initialize`, `tools/list`,
+the progressive discovery tools and public tool calls pass anonymously.
+
+```python
+mcp = FastAPIMCP(app, auth=GitHubProvider(...), selective_auth=True)
+```
+
+Nothing to declare: a route is protected when its dependency tree carries a
+FastAPI security scheme — `Security(...)`, or a `Depends` chain reaching
+`HTTPBearer()` / `APIKeyHeader()` / `OAuth2PasswordBearer()` … — the same
+signal OpenAPI's `security:` field is built from. A hand-rolled
+`raise HTTPException(401)` inside a plain `Depends` is invisible here exactly
+as it is to OpenAPI; use a security scheme (your docs improve too).
+
+How the call is judged, per mode:
+
+- **`tools`** — the called tool's name is in the protected set.
+- **`graphql` / `progressive`** — the `graphql_query` / `graphql_mutation`
+  document is walked against the schema (each leaf field *is* a route), so
+  aliases and fragments cannot disguise a field. Touching one protected
+  route challenges the **whole** call — no partial execution — and
+  `@include` / `@skip` with variables count as "may execute" (fail closed).
+
+The 401 is fastmcp's own (`WWW-Authenticate: Bearer resource_metadata=…`,
+RFC 6750 / 9728), so clients start the OAuth flow as with the blanket mode.
+FastAPI's security dependency remains the authorization authority —
+`passthrough_headers` still forwards the Bearer, the routes still verify
+scopes and identities themselves; the provider verifies the token only to
+decide whether to challenge. HTTP transport only: in-memory clients bypass
+ASGI and behave as without it. `readiness().protected` counts the routes
+that will be challenged.
+
 ## Observability (OpenTelemetry)
 
 Install an OpenTelemetry SDK next to your app — that's the whole setup. One

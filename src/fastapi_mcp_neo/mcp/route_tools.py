@@ -456,20 +456,22 @@ def _resolve_tool_names(entries: list[tuple[Any, Any, tuple[str, ...]]]) -> list
     return names
 
 
-def register_route_tools(
-    mcp: Any,
-    handler: RouterGraphQLHandler,
-    *,
-    allow_mutation: bool = False,
-) -> int:
-    """Register one tool per route — the whole toolset of tools mode.
+#: One tools-mode tool before registration: (route, schema field, domain
+#: path, resolved tool name). The single plan both ``register_route_tools``
+#: and the selective-auth gate read, so the gate keys protected routes by
+#: the FINAL tool name (collisions escalate names past the function name).
+ToolPlan = list[tuple[Any, Any, tuple[str, ...], str]]
+
+
+def plan_route_tools(handler: RouterGraphQLHandler) -> ToolPlan:
+    """Resolve every tool tools mode would register, without registering.
 
     Domain structure is INERT here (the agent never writes documents),
-    so registration iterates the ROUTE list and follows each route's
-    domain path — already split on multi-segment tags at scan time
-    ("iam:users" -> ("iam", "users")) — only to locate the field in the
-    schema and wrap the internal document. The group tree's depth is
-    irrelevant by construction. Returns the number of tools registered."""
+    so the plan iterates the ROUTE list and follows each route's domain
+    path — already split on multi-segment tags at scan time ("iam:users"
+    -> ("iam", "users")) — only to locate the field in the schema and wrap
+    the internal document. The group tree's depth is irrelevant by
+    construction."""
     schema: GraphQLSchema = handler.schema
     entries: list[tuple[Any, Any, tuple[str, ...]]] = []
     for route in handler.routes:
@@ -510,7 +512,27 @@ def register_route_tools(
         entries.append((route, field, domain_path))
 
     names = _resolve_tool_names(entries)
-    for (route, field, domain_path), tool_name in zip(entries, names, strict=False):
+    return [
+        (route, field, domain_path, name)
+        for (route, field, domain_path), name in zip(entries, names, strict=False)
+    ]
+
+
+def register_route_tools(
+    mcp: Any,
+    handler: RouterGraphQLHandler,
+    *,
+    allow_mutation: bool = False,
+    plan: ToolPlan | None = None,
+) -> int:
+    """Register one tool per route — the whole toolset of tools mode.
+
+    ``plan`` (from ``plan_route_tools``) skips re-planning when the caller
+    already resolved names (selective auth does). Returns the number of
+    tools registered."""
+    if plan is None:
+        plan = plan_route_tools(handler)
+    for route, field, domain_path, tool_name in plan:
         _register_field_tool(
             mcp,
             handler,
@@ -520,4 +542,4 @@ def register_route_tools(
             is_mutation=route.is_mutation,
             tool_name=tool_name,
         )
-    return len(entries)
+    return len(plan)

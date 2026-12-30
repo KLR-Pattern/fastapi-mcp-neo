@@ -132,6 +132,25 @@ class FastAPIMCP:
         exclude_deprecated: Drop routes declared ``deprecated=True`` — a
             config-level silent drop, like the path/tag filters. Routes
             that stay keep their GraphQL-native deprecation mark.
+        selective_auth: Requires ``auth=``. Keep the provider's OAuth routes
+            and discovery metadata, but issue its 401 challenge ONLY for
+            calls that touch a protected route — one whose dependency tree
+            carries a ``SecurityBase`` (``Security(...)`` or ``Depends``
+            reaching one; the signal OpenAPI's ``security:`` uses).``
+            ``initialize``, ``tools/list``, the progressive discovery tools
+            and public tool calls pass anonymously. In ``tools`` mode the
+            called tool's name decides; in ``graphql``/``progressive`` the
+            document is walked schema-aware (aliases and fragments do not
+            disguise a field) and touching one protected route challenges
+            the WHOLE call — no partial execution; ``@include``/``@skip``
+            with variables count as "may execute". A hand-rolled
+            ``raise HTTPException(401)`` inside a plain ``Depends`` is
+            invisible here as it is to OpenAPI — use a ``SecurityBase``.
+            FastAPI's dependency stays the authorization authority; the
+            provider verifies only to decide the challenge. HTTP transport
+            only (in-memory clients bypass ASGI). Default False: with an
+            ``auth=`` provider and no ``selective_auth``, the whole endpoint
+            needs a token as before.
     """
 
     def __init__(
@@ -153,7 +172,14 @@ class FastAPIMCP:
         max_concurrency: int | None = 16,
         max_depth: int | None = 10,
         document_cache_size: int = 128,
+        selective_auth: bool = False,
     ) -> None:
+        if selective_auth and auth is None:
+            raise GQLMCPConfigError(
+                "selective_auth requires auth=... — there is no provider to issue "
+                "the 401 challenge. Pass auth=<AuthProvider> or drop selective_auth."
+            )
+        self._selective_auth = selective_auth
         self._mode = mode
         self._instructions = instructions
         self._progressive_threshold = progressive_threshold
@@ -196,6 +222,15 @@ class FastAPIMCP:
                 TOOLS_THRESHOLD,
             )
         self._domains = DomainRegistry(self._handler.routes)
+        if selective_auth:
+            protected = sum(1 for r in self._handler.routes if r.requires_auth)
+            if protected == 0:
+                logger.warning(
+                    "selective_auth=True but no route carries a security dependency: "
+                    "nothing will be challenged. Protected routes need a SecurityBase "
+                    "dependency (Security(...) or Depends(HTTPBearer()...)), the same "
+                    "signal OpenAPI's security: field uses."
+                )
         self._mcp = self._build_mcp(name, allow_mutation, auth, instructions)
 
     def _resolve_mode(
@@ -226,13 +261,29 @@ class FastAPIMCP:
 
         if self._resolved_mode == "tools" and instructions is None:
             instructions = _TOOLS_DEFAULT_INSTRUCTIONS
-        mcp = FastMCP(name, auth=auth, instructions=instructions)
-        if self._resolved_mode == "tools":
-            from fastapi_mcp_neo.mcp.route_tools import register_route_tools
-
-            register_route_tools(
-                mcp, self._handler, allow_mutation=allow_mutation
+        if self._selective_auth:
+            from fastapi_mcp_neo.mcp.selective_auth import (
+                build_selective_mcp,
+                document_gate,
+                tools_mode_gate,
             )
+
+            gate = (
+                tools_mode_gate(self._handler)
+                if self._resolved_mode == "tools"
+                else document_gate(self._handler)
+            )
+            mcp = build_selective_mcp(
+                name=name, auth=auth, instructions=instructions, is_protected=gate
+            )
+        else:
+            mcp = FastMCP(name, auth=auth, instructions=instructions)
+        if self._resolved_mode == "tools":
+            from fastapi_mcp_neo.mcp.route_tools import plan_route_tools, register_route_tools
+
+            # One plan for the gate's protected-name set and registration.
+            plan = plan_route_tools(self._handler)
+            register_route_tools(mcp, self._handler, allow_mutation=allow_mutation, plan=plan)
         elif self._resolved_mode == "progressive":
             from fastapi_mcp_neo.mcp.progressive_tools import register_progressive_tools
 

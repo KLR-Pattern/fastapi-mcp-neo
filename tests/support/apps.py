@@ -135,6 +135,23 @@ def auth_app() -> FastAPI:
 WHOAMI_QUERY = "{ iam { whoami { user } } }"
 
 
+def mixed_auth_app() -> FastAPI:
+    """One public and one protected route in the SAME domain — the fixture
+    for selective MCP auth: a document touching only ``list_users`` must
+    pass anonymously, one touching ``whoami`` must be challenged."""
+    app = FastAPI()
+
+    @app.get("/users", response_model=list[UserOut], tags=["iam"])
+    async def list_users() -> list[UserOut]:
+        return [UserOut(id=1, name="alice", email="a@x.io")]
+
+    @app.get("/whoami", response_model=WhoOut, tags=["iam"])
+    async def whoami(user: str = Depends(bearer_user)) -> WhoOut:
+        return WhoOut(user=user)
+
+    return app
+
+
 def big_app(n: int = 30) -> FastAPI:
     """App with ``n`` distinct GET routes, for progressive-threshold tests.
 

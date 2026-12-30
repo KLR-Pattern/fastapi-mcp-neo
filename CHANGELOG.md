@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`FastAPIMCP(..., auth=provider, selective_auth=True)` — selective MCP
+  authentication (#14).** `auth=` alone is all-or-nothing: with a provider
+  attached even `initialize` / `tools/list` need a token, so anonymous
+  discovery is impossible; without one a protected route's 401 surfaces as a
+  tool error inside HTTP 200, which MCP clients' OAuth machinery never sees
+  (it starts the login flow only on a transport-level 401). With
+  `selective_auth=True` the provider's OAuth routes and discovery metadata
+  stay, and its 401 challenge is issued only for calls that touch a
+  protected route; everything else passes anonymously. Protected means the
+  route's dependency tree carries a FastAPI security scheme
+  (`Security(...)` or a `Depends` reaching one) — the signal OpenAPI's
+  `security:` field is built from, so nothing needs declaring; a hand-rolled
+  `HTTPException(401)` in a plain `Depends` stays invisible, as to OpenAPI.
+  `tools` mode judges by the called tool's final name; `graphql` /
+  `progressive` walk the document against the schema with graphql-core's
+  `TypeInfo` (aliases and fragments cannot disguise a field), touch one
+  protected leaf and the whole call is challenged — no partial execution;
+  `@include`/`@skip` with variables count as "may execute". The 401 is
+  fastmcp's own (inherited `RequireAuthMiddleware` with only the gate
+  overridden, swapped in via `http_app()` so `run()` and both `mount_to()`
+  flavours are covered); fastmcp's per-tool `AuthCheck` was unusable (no
+  arguments, and a failed check hides the tool instead of challenging).
+  FastAPI's security dependency remains the authorization authority.
+  `ReadinessReport.protected` counts the routes that will be challenged.
+  Default `False`: existing behaviour, SDL and tool names are unchanged.
+
 ## 0.19.0 (2026-10-25)
 
 ### Fixed
