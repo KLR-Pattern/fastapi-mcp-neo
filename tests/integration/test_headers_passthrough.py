@@ -12,10 +12,12 @@ sequence disables forwarding.
 import asyncio
 
 import pytest
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from graphql import GraphQLError
+from pydantic import BaseModel
 
 from fastapi_mcp_neo.handler import RouterGraphQLHandler
+from fastapi_mcp_neo.invoker import HeaderContext
 from tests.support.apps import WHOAMI_QUERY, auth_app
 from tests.support.models import NoteOut, WhoOut
 
@@ -163,3 +165,92 @@ class TestAuthPassthroughAdversarial:
         assert result["data"]["iam"]["secrets"] is None
         assert result["errors"][0]["extensions"]["code"] == "HTTP_403"
         assert len(result["errors"]) == 1
+
+
+class TestExtraHeadersHook:
+    """The server-side ``extra_headers`` hook through ``execute()``: run once
+    per route call inside the resolver, merged over the passthrough set,
+    isolated per concurrent caller. This is the trusted side of the header
+    boundary — its output is not filtered through the passthrough whitelist."""
+
+    @staticmethod
+    def _echo_app() -> FastAPI:
+        class EchoOut(BaseModel):
+            tenant: str | None
+            trusted: str | None
+            who: str | None
+
+        app = FastAPI()
+
+        @app.get("/a", response_model=EchoOut, tags=["t"])
+        async def a(request: Request) -> EchoOut:
+            h = request.headers
+            return EchoOut(tenant=h.get("x-tenant"), trusted=h.get("x-trusted"), who=h.get("x-who"))
+
+        @app.get("/b", response_model=EchoOut, tags=["t"])
+        async def b(request: Request) -> EchoOut:
+            h = request.headers
+            return EchoOut(tenant=h.get("x-tenant"), trusted=h.get("x-trusted"), who=h.get("x-who"))
+
+        return app
+
+    ECHO = "{ tenant trusted who }"
+    DOC = "{ t { a { tenant trusted who } b { tenant trusted who } } }"
+
+    async def test_hook_output_reaches_the_route_and_wins_over_passthrough(self, make_handler):
+        seen: list[HeaderContext] = []
+
+        def hook(ctx: HeaderContext) -> dict[str, str]:
+            seen.append(ctx)
+            return {"x-trusted": "server", "x-tenant": "server-side"}
+
+        handler = make_handler(
+            self._echo_app(), passthrough_headers=["x-tenant"], extra_headers=hook
+        )
+        r = await handler.execute(self.DOC, headers={"x-tenant": "caller"})
+        for field in ("a", "b"):
+            assert r["data"]["t"][field] == {
+                "tenant": "server-side",  # hook wins over the forwarded value
+                "trusted": "server",  # not in the whitelist: only the hook can set it
+                "who": None,
+            }
+        assert [c.route.path for c in seen] == ["/a", "/b"], "once per route field, with its route"
+        assert all(c.passthrough == {"x-tenant": "caller"} for c in seen)
+
+    async def test_concurrent_callers_are_isolated(self, make_handler):
+        """The hook derives a header from the per-call passthrough set: two
+        concurrent executes must each see their own caller's value."""
+
+        def hook(ctx: HeaderContext) -> dict[str, str]:
+            return {"x-who": ctx.passthrough.get("x-tenant", "?")}
+
+        handler = make_handler(
+            self._echo_app(), passthrough_headers=["x-tenant"], extra_headers=hook
+        )
+        ra, rb = await asyncio.gather(
+            handler.execute(self.DOC, headers={"x-tenant": "alice"}),
+            handler.execute(self.DOC, headers={"x-tenant": "bob"}),
+        )
+        assert ra["data"]["t"]["a"]["who"] == "alice" and rb["data"]["t"]["a"]["who"] == "bob"
+        assert ra["data"]["t"]["b"]["who"] == "alice" and rb["data"]["t"]["b"]["who"] == "bob"
+
+    async def test_raising_hook_fails_that_field_only(self, make_handler):
+        def boom(ctx: HeaderContext) -> dict[str, str]:
+            if ctx.route.path == "/a":
+                raise RuntimeError("exchange down")
+            return {}
+
+        handler = make_handler(self._echo_app(), extra_headers=boom)
+        r = await handler.execute(self.DOC)
+        assert r["data"]["t"]["a"] is None
+        assert "exchange down" in r["errors"][0]["message"]
+        assert r["data"]["t"]["b"]["trusted"] is None  # sibling survived
+
+    def test_rejects_non_callable(self):
+        with pytest.raises(TypeError, match="extra_headers must be a callable"):
+            RouterGraphQLHandler(self._echo_app(), extra_headers={"x": "y"})  # type: ignore[arg-type]
+
+    def test_property(self):
+        hook = lambda ctx: {}  # noqa: E731
+        assert RouterGraphQLHandler(self._echo_app()).extra_headers is None
+        assert RouterGraphQLHandler(self._echo_app(), extra_headers=hook).extra_headers is hook

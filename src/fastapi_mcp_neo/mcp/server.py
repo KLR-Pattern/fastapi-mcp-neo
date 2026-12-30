@@ -23,6 +23,7 @@ PROGRESSIVE_THRESHOLD = 25
 TOOLS_THRESHOLD = 50
 
 if TYPE_CHECKING:
+    from fastapi_mcp_neo.invoker import ExtraHeaders
     from fastapi_mcp_neo.mcp.route_tools import NameFrom
 
 # Default initialize-time guidance for tools mode (user-supplied
@@ -177,6 +178,21 @@ class FastAPIMCP:
             subtree (the shape repeats to the data's depth). The
             output/input schema walks use the same budget and describe a
             capped object as such instead of as an unconstrained object.
+        extra_headers: Server-side header hook, ``(HeaderContext) -> headers``
+            (sync or async), run once PER ROUTE CALL inside the resolver —
+            concurrent sibling fields never share a result. Its output is
+            merged OVER the passthrough headers (the hook wins) and is NOT
+            filtered through ``passthrough_headers``: by design, it is the
+            trusted side of the boundary — the place for server-owned
+            headers (provenance, tenant) and credentials the server
+            resolves (token exchange, e.g. an upstream token for the
+            verified ``ctx.access_token``). ``HeaderContext`` carries the
+            route, EVERY inbound header (lowercase names), the passthrough
+            subset and fastmcp's verified access token (``None`` without an
+            auth provider or HTTP request). Protocol headers
+            (``content-type`` / ``accept``) are refused as on the passthrough
+            side. A raising hook fails that field only. Applies to every
+            mode (tools mode runs the same resolvers).
     """
 
     def __init__(
@@ -201,6 +217,7 @@ class FastAPIMCP:
         selective_auth: bool = False,
         name_from: NameFrom = "function",
         max_selection_depth: int | None = None,
+        extra_headers: ExtraHeaders | None = None,
     ) -> None:
         if max_selection_depth is not None and max_selection_depth < 1:
             raise GQLMCPConfigError(
@@ -234,6 +251,7 @@ class FastAPIMCP:
             max_concurrency=max_concurrency,
             max_depth=max_depth,
             document_cache_size=document_cache_size,
+            extra_headers=extra_headers,
         )
         self._resolved_mode = self._resolve_mode(mode)
         route_count = len(self._handler.routes)

@@ -41,6 +41,19 @@
   `RouteInfo.operation_id` exposes the value. An unknown `name_from` fails
   at construction. fastapi_mcp migration: `"operation_id"` reproduces its
   `list_notes_notes_get`-style tool names.
+- **`FastAPIMCP(..., extra_headers=hook)` — server-side header hook (#13).**
+  `(HeaderContext) -> headers` (sync or async), run once PER ROUTE CALL
+  inside the resolver (concurrent sibling fields never share a result) and
+  merged OVER the passthrough headers — the hook wins. Its output is not
+  filtered through `passthrough_headers` by design: `filter_passthrough_headers`
+  is the untrusted side of the boundary, this is the trusted side, the place
+  for server-owned headers (provenance, tenant) and credentials the server
+  resolves (token exchange for fastmcp's verified `ctx.access_token`).
+  `HeaderContext` carries the route, EVERY inbound header (lowercase names),
+  the passthrough subset and the access token (`{}` / `None` without an HTTP
+  request). Protocol headers (`content-type` / `accept`) are refused as on
+  the passthrough side; a raising hook fails that field only. All modes.
+  `HeaderContext` / `ExtraHeaders` are exported.
 
 ### Fixed
 

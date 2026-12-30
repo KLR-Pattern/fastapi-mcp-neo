@@ -6,6 +6,7 @@ through handler.execute lives in integration/test_handler_runtime.py.
 """
 
 from contextlib import asynccontextmanager
+from typing import Any
 
 import pytest
 from fastapi import FastAPI
@@ -13,12 +14,14 @@ from graphql import GraphQLError
 
 from fastapi_mcp_neo.invoker import (
     GQLMCPRuntimeError,
+    HeaderContext,
     RouteInvoker,
     _render_param,
     build_request,
     filter_passthrough_headers,
+    resolve_extra_headers,
 )
-from fastapi_mcp_neo.scanner import RouterScanner
+from fastapi_mcp_neo.scanner import RouteInfo, RouterScanner
 from tests.support.models import ItemCreate, ItemOut
 
 
@@ -304,3 +307,74 @@ class TestResponseBodyShapes:
         message = exc.value.message
         assert message.endswith("…"), "the overflow must be visibly truncated"
         assert "x" * 600 not in message
+
+
+class TestResolveExtraHeaders:
+    """The server-side ``extra_headers`` hook: merged OVER the passthrough
+    headers (hook wins), names lowercased, protocol headers refused, and
+    fed a ``HeaderContext`` that sees every inbound header and the verified
+    access token — ``{}`` / ``None`` without an HTTP request."""
+
+    @staticmethod
+    def _route() -> RouteInfo:
+        app = FastAPI()
+
+        @app.get("/x", response_model=ItemOut)
+        async def x() -> ItemOut:
+            return ItemOut(id=1, name="x")
+
+        routes, _ = RouterScanner(app).scan()
+        return routes[0]
+
+    async def test_sync_hook_wins_over_passthrough(self):
+        calls: list[HeaderContext] = []
+
+        def hook(ctx: HeaderContext) -> dict[str, str]:
+            calls.append(ctx)
+            return {"X-Tenant": "server", "x-added": 42}
+
+        merged = await resolve_extra_headers(hook, self._route(), {"x-tenant": "caller"})
+        assert merged == {"x-tenant": "server", "x-added": "42"}
+        (ctx,) = calls
+        assert ctx.route.path == "/x"
+        assert ctx.passthrough == {"x-tenant": "caller"}
+        assert ctx.inbound == {} and ctx.access_token is None  # no HTTP request here
+
+    async def test_async_hook_is_awaited(self):
+        async def hook(ctx: HeaderContext) -> dict[str, str]:
+            return {"x-a": "1"}
+
+        assert await resolve_extra_headers(hook, self._route(), None) == {"x-a": "1"}
+
+    async def test_protocol_headers_are_refused(self):
+        hook = lambda ctx: {"content-type": "text/plain", "Accept": "x/y", "x-ok": "1"}  # noqa: E731
+        assert await resolve_extra_headers(hook, self._route(), None) == {"x-ok": "1"}
+
+    async def test_access_token_comes_from_fastmcp_context(self, monkeypatch):
+        import fastmcp.server.dependencies as deps
+
+        sentinel = object()
+        monkeypatch.setattr(deps, "get_access_token", lambda: sentinel)
+        seen: list[Any] = []
+        hook = lambda ctx: seen.append(ctx.access_token) or {}  # noqa: E731
+        await resolve_extra_headers(hook, self._route(), None)
+        assert seen == [sentinel]
+
+    async def test_raising_hook_names_the_route(self):
+        def boom(ctx: HeaderContext) -> dict[str, str]:
+            raise RuntimeError("token exchange down")
+
+        with pytest.raises(
+            GQLMCPRuntimeError, match=r"extra_headers hook failed for GET /x: token exchange"
+        ):
+            await resolve_extra_headers(boom, self._route(), None)
+
+    async def test_non_mapping_result_is_rejected(self):
+        with pytest.raises(GQLMCPRuntimeError, match="expected a mapping"):
+            await resolve_extra_headers(lambda ctx: ["x"], self._route(), None)
+
+    async def test_without_passthrough_the_hook_stands_alone(self):
+        assert await resolve_extra_headers(lambda ctx: {"x-a": "1"}, self._route(), None) == {
+            "x-a": "1"
+        }
+        assert await resolve_extra_headers(lambda ctx: {}, self._route(), None) == {}

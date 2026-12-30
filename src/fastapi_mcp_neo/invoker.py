@@ -9,9 +9,10 @@ on first use and held open until ``aclose()``.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from datetime import time as dt_time
@@ -95,6 +96,89 @@ def filter_passthrough_headers(
     """
     allowed_lower = {h.strip().lower() for h in allowed} - _PROTECTED_HEADERS
     return {k.lower(): v for k, v in headers.items() if k.lower() in allowed_lower}
+
+
+@dataclass(frozen=True)
+class HeaderContext:
+    """What the ``extra_headers`` hook sees for one route call.
+
+    ``inbound`` is EVERY inbound HTTP header (lowercase names) — not the
+    whitelisted subset: the hook is the trusted side of the boundary and may
+    read what it wants. ``passthrough`` is the subset that passed
+    ``passthrough_headers`` (what the caller may forward). ``access_token``
+    is the token fastmcp's auth provider verified for this request, when a
+    provider is configured and the request carried a valid one. Without an
+    HTTP request (in-memory clients, direct ``graphql()`` on the schema)
+    ``inbound`` and ``passthrough`` are empty and ``access_token`` is None.
+    """
+
+    route: RouteInfo
+    inbound: Mapping[str, str]
+    passthrough: Mapping[str, str]
+    access_token: Any = None
+
+
+#: ``(HeaderContext) -> headers`` (sync or async). The result is merged OVER
+#: the passthrough headers with names lowercased — the hook always wins.
+ExtraHeaders = Callable[[HeaderContext], Mapping[str, str] | Awaitable[Mapping[str, str]]]
+
+
+def _request_context() -> tuple[dict[str, str], Any]:
+    """(all inbound headers, verified access token) from fastmcp's request
+    context; ``({}, None)`` without fastmcp or without an HTTP request."""
+    try:
+        from fastmcp.server.dependencies import get_access_token, get_http_headers
+    except ImportError:  # pragma: no cover - fastmcp is an optional extra
+        return {}, None
+    return get_http_headers(include_all=True), get_access_token()
+
+
+async def resolve_extra_headers(
+    hook: ExtraHeaders, route: RouteInfo, passthrough: Mapping[str, str] | None
+) -> dict[str, str]:
+    """Run the ``extra_headers`` hook for one route call and merge.
+
+    Order: passthrough first, hook over it (``base < passthrough < hook`` is
+    finished in ``build_request``). The hook's output is NOT filtered through
+    the passthrough whitelist — by design: ``filter_passthrough_headers`` is
+    the untrusted side of the boundary, this is the trusted side, the
+    place for server-owned headers (provenance, tenant) and credentials the
+    server resolves (token exchange) — protocol headers (``content-type`` /
+    ``accept``) excepted, refused as on the passthrough side. A raising hook
+    fails THAT field only (a GraphQL field error with the route named),
+    never the whole document.
+    """
+    inbound, access_token = _request_context()
+    ctx = HeaderContext(
+        route=route,
+        inbound=inbound,
+        passthrough=dict(passthrough or {}),
+        access_token=access_token,
+    )
+    try:
+        result = hook(ctx)
+        if inspect.isawaitable(result):
+            result = await result
+    except Exception as exc:  # the hook is application code: name the route
+        raise GQLMCPRuntimeError(
+            f"extra_headers hook failed for {route.method} {route.path}: {exc}"
+        ) from exc
+    if not isinstance(result, Mapping):
+        raise GQLMCPRuntimeError(
+            f"extra_headers hook for {route.method} {route.path} returned "
+            f"{type(result).__name__}, expected a mapping of header names to values"
+        )
+    merged = {k.lower(): v for k, v in (passthrough or {}).items()}
+    # Protocol headers are refused here exactly as on the passthrough side:
+    # the invoker owns them, and a hook value would retype the JSON request.
+    merged.update(
+        {
+            str(k).lower(): str(v)
+            for k, v in result.items()
+            if str(k).lower() not in _PROTECTED_HEADERS
+        }
+    )
+    return merged
 
 
 def build_request(

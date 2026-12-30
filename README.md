@@ -785,6 +785,30 @@ decide whether to challenge. HTTP transport only: in-memory clients bypass
 ASGI and behave as without it. `readiness().protected` counts the routes
 that will be challenged.
 
+### Server-side headers: the `extra_headers` hook
+
+`passthrough_headers` is the *untrusted* side of the header boundary: a
+whitelist of what the caller may forward. `extra_headers` is the *trusted*
+side — a hook whose output rides every route call and is never filtered:
+
+```python
+async def extra_headers(ctx: HeaderContext) -> dict[str, str]:
+    # ctx.route, ctx.inbound (EVERY inbound header), ctx.passthrough, ctx.access_token
+    if ctx.access_token is not None:
+        return {"authorization": f"Bearer {await exchange(ctx.access_token)}"}
+    return {"x-service-provenance": "fastapi-mcp-neo", "x-tenant": ctx.inbound.get("x-tenant", "")}
+
+FastAPIMCP(app, extra_headers=extra_headers)
+```
+
+Merged **over** the passthrough set (the hook wins). Run once per route
+call, inside the resolver — concurrent sibling fields never share a
+result. Use it for audit/provenance markers, tenant headers the caller
+must not forge, or resolving an upstream credential from the token
+fastmcp's provider verified (`ctx.access_token`, `None` without a provider
+or an HTTP request). Protocol headers (`content-type` / `accept`) are
+refused as on the passthrough side. A raising hook fails that field only.
+
 ## Observability (OpenTelemetry)
 
 Install an OpenTelemetry SDK next to your app — that's the whole setup. One

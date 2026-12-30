@@ -30,7 +30,12 @@ from graphql import (
     Undefined,
 )
 
-from fastapi_mcp_neo.invoker import InvocationContext, RouteInvoker
+from fastapi_mcp_neo.invoker import (
+    ExtraHeaders,
+    InvocationContext,
+    RouteInvoker,
+    resolve_extra_headers,
+)
 from fastapi_mcp_neo.naming import DuplicateFieldError
 from fastapi_mcp_neo.scalars import GraphQLJSON
 from fastapi_mcp_neo.scanner import OutputKind, ParamInfo, RouteInfo
@@ -76,7 +81,7 @@ def _arguments(route: RouteInfo, types: TypeBuilder) -> dict[str, GraphQLArgumen
     return args
 
 
-def _resolver(route: RouteInfo, invoker: RouteInvoker) -> Any:
+def _resolver(route: RouteInfo, invoker: RouteInvoker, hook: ExtraHeaders | None = None) -> Any:
     # GraphQL-name -> wire-name for sanitized arguments: the executor hands
     # kwargs keyed by the (legal) GraphQL name, the request needs the wire one.
     rename = {
@@ -92,6 +97,11 @@ def _resolver(route: RouteInfo, invoker: RouteInvoker) -> Any:
         # behavior.
         context = _info.context
         headers = context.headers if isinstance(context, InvocationContext) else None
+        if hook is not None:
+            # Per ROUTE call, inside the resolver: the hook knows which route
+            # is about to run and runs once per field — concurrent sibling
+            # fields never share a result.
+            headers = await resolve_extra_headers(hook, route, headers)
         if rename:
             kwargs = {rename.get(k, k): v for k, v in kwargs.items()}
         return await invoker.invoke(route, kwargs, extra_headers=headers)
@@ -107,7 +117,10 @@ def _deprecation_reason(route: RouteInfo) -> str | None:
 
 
 def _leaf_field(
-    route: RouteInfo, invoker: RouteInvoker, types: TypeBuilder
+    route: RouteInfo,
+    invoker: RouteInvoker,
+    types: TypeBuilder,
+    extra_headers: ExtraHeaders | None = None,
 ) -> GraphQLField:
     # Route responses are deliberately NULLABLE at the field level: a route
     # erroring (4xx/5xx) must null only its own field, so agents composing
@@ -124,7 +137,7 @@ def _leaf_field(
             "Returns true on success — this route has no response body "
             "(-> None / 204); failures surface as field errors."
         )
-        base_resolve = _resolver(route, invoker)
+        base_resolve = _resolver(route, invoker, extra_headers)
 
         async def void_resolve(_root: Any, _info: Any, **kwargs: Any) -> bool:
             await base_resolve(_root, _info, **kwargs)
@@ -144,7 +157,7 @@ def _leaf_field(
         return GraphQLField(
             GraphQLJSON,
             args=_arguments(route, types),
-            resolve=_resolver(route, invoker),
+            resolve=_resolver(route, invoker, extra_headers),
             description=append_note(description, plan.sdl_note),
             deprecation_reason=_deprecation_reason(route),
         )
@@ -160,7 +173,7 @@ def _leaf_field(
     return GraphQLField(
         response_type,
         args=_arguments(route, types),
-        resolve=_resolver(route, invoker),
+        resolve=_resolver(route, invoker, extra_headers),
         description=description,
         deprecation_reason=_deprecation_reason(route),
     )
@@ -194,10 +207,12 @@ class SchemaBuilder:
         routes: Sequence[RouteInfo],
         invoker: RouteInvoker,
         types: TypeBuilder | None = None,
+        extra_headers: ExtraHeaders | None = None,
     ) -> None:
         self._routes = list(routes)
         self._invoker = invoker
         self._types = types or TypeBuilder()
+        self._extra_headers = extra_headers
         self._used_type_names: dict[str, tuple[str, ...]] = {}
         # (domain path, field name) -> field indexes consumed by the
         # progressive-disclosure tools. The composite key is what allows the
@@ -258,7 +273,9 @@ class SchemaBuilder:
                     f"function or re-tag one route into another domain."
                 )
             seen[route.field_name] = (route.method, route.path)
-            field = _leaf_field(route, self._invoker, self._types)
+            field = _leaf_field(
+                route, self._invoker, self._types, extra_headers=self._extra_headers
+            )
             index[(path, route.field_name)] = field
             fields[route.field_name] = field
         child_segments: list[str] = []
