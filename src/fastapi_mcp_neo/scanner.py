@@ -22,6 +22,7 @@ from fastapi.dependencies.utils import get_typed_return_annotation
 from fastapi.params import File, Form
 from fastapi.responses import Response
 from fastapi.routing import APIRoute
+from fastapi.security.base import SecurityBase
 from fastapi.utils import DefaultPlaceholder  # type: ignore[attr-defined]
 from pydantic import BaseModel
 from pydantic.fields import FieldInfo
@@ -145,6 +146,11 @@ class RouteInfo:
     # @mcp_query / @mcp_mutation override: the route's read/write truth as
     # its author declared it ("query" | "mutation" | None = verb default).
     force: str | None = None
+    # The route's dependency tree carries a SecurityBase dependency (direct
+    # ``Security(...)`` or a ``Depends`` chain reaching one) — the signal
+    # OpenAPI's ``security:`` field is built from. Selective MCP auth
+    # challenges exactly these routes; nothing else needs declaring.
+    requires_auth: bool = False
     # Output classification computed once at scan time (_classify_output):
     # the single source the startup notice, ReadinessReport, and the SDL
     # field note all read.
@@ -192,6 +198,10 @@ class ReadinessReport:
     skips: tuple[SkipRecord, ...]  # never entered the schema
     degraded: tuple[DegradedRecord, ...]  # in the schema, no field selection
     degraded_fields: tuple[tuple[str, str], ...]  # (Model.field, reason)
+    # Routes carrying a security dependency — the ones MCP-side selective
+    # auth (``FastAPIMCP(selective_auth=True)``) will challenge. A count,
+    # not a list: the per-route flag lives on ``RouteInfo.requires_auth``.
+    protected: int = 0
 
     @property
     def ready(self) -> bool:
@@ -215,6 +225,7 @@ def build_readiness_report(
             if (reason := _degraded_reason(r)) is not None
         ),
         degraded_fields=tuple(types.degraded_fields),
+        protected=sum(1 for r in routes if r.requires_auth),
     )
 
 
@@ -381,6 +392,25 @@ class _FlatParams:
     header: tuple[Any, ...]
     cookie: tuple[Any, ...]
     body: tuple[Any, ...]
+
+
+def _has_security_dependency(dependant: Dependant) -> bool:
+    """True when any dependency below the endpoint is a ``SecurityBase``
+    (``Security(...)`` or ``Depends(HTTPBearer() / APIKeyHeader() / …)``,
+    transitively) — the same walk OpenAPI's ``security:`` field is derived
+    from. A hand-rolled ``raise HTTPException(401)`` inside a plain
+    ``Depends`` is invisible here exactly as it is to OpenAPI."""
+    seen: set[int] = set()
+    stack: list[Dependant] = [dependant]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if current is not dependant and isinstance(current.call, SecurityBase):
+            return True
+        stack.extend(current.dependencies)
+    return False
 
 
 def _flatten_params(dependant: Dependant) -> _FlatParams:
@@ -817,6 +847,7 @@ class RouterScanner:
         description = route.summary or route.description or None
         # OpenAPI's `deprecated: true` becomes GraphQL-native deprecation.
         deprecated = bool(getattr(route, "deprecated", False))
+        requires_auth = _has_security_dependency(route.dependant)
         return RouteInfo(
             route=route,
             method=method,
@@ -832,6 +863,7 @@ class RouterScanner:
             response_filter=response_filter,
             domains=domains_for(str_tags, route.path),
             force=force,
+            requires_auth=requires_auth,
             output=_classify_output(
                 response_annotation, response_filter, typevar_response, param_reasons
             ),

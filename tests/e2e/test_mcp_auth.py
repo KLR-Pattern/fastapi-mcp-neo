@@ -5,13 +5,22 @@ Complementary to e2e/test_oauth_flow.py: that file drives the full caller
 OAuth dance; this one pins how the server exposes the provider.
 """
 
+import json
+
 import pytest
 from fastapi import FastAPI
 from fastmcp.server.auth.providers.in_memory import InMemoryOAuthProvider
 
-from fastapi_mcp_neo import FastAPIMCP
-from tests.support.apps import users_app
-from tests.support.mcp import http_client, jsonrpc_initialize
+from fastapi_mcp_neo import FastAPIMCP, GQLMCPConfigError
+from tests.support.apps import mixed_auth_app, users_app
+from tests.support.mcp import (
+    http_client,
+    jsonrpc,
+    jsonrpc_initialize,
+    open_session,
+    rpc_messages,
+    streamable_post,
+)
 
 
 class TestAuthProviderPassthrough:
@@ -90,3 +99,204 @@ class TestAuthProviderPassthrough:
             assert r.status_code == 200, "discovery metadata at host root"
             r = await c.get("/auth/callback")
             assert r.json() == {"host": "route-wins"}
+
+
+class TestSelectiveAuth:
+    """``selective_auth=True``: the provider's OAuth routes and discovery
+    stay, but its 401 challenge is issued ONLY for calls that touch a route
+    with a security dependency. Everything else — initialize, tools/list,
+    discovery tools, public calls — is anonymous. The 401 itself is
+    fastmcp's (same ``WWW-Authenticate`` shape as the blanket mode)."""
+
+    BASE = "http://localhost:9"
+    PATH = "/mcp/"
+
+    @staticmethod
+    def _provider() -> InMemoryOAuthProvider:
+        return InMemoryOAuthProvider(base_url="http://localhost:9")
+
+    def _mounted(self, mode: str, **mount_kw) -> FastAPI:
+        host = FastAPI()
+        FastAPIMCP(
+            mixed_auth_app(),
+            mode=mode,  # type: ignore[arg-type]
+            name="selective-api",
+            auth=self._provider(),
+            selective_auth=True,
+        ).mount_to(host, "/mcp", **mount_kw)
+        return host
+
+    # ------------------------------------------------------------- wiring
+
+    def test_requires_an_auth_provider(self):
+        with pytest.raises(GQLMCPConfigError, match="selective_auth requires auth="):
+            FastAPIMCP(mixed_auth_app(), selective_auth=True)
+
+    def test_streamable_route_carries_the_selective_middleware(self):
+        """The swap lands on the one route fastmcp guards; with the flag off
+        the blanket middleware stays (default behaviour untouched)."""
+        selective = FastAPIMCP(
+            mixed_auth_app(), auth=self._provider(), selective_auth=True
+        )
+        blanket = FastAPIMCP(mixed_auth_app(), auth=self._provider())
+
+        def endpoints(mcp) -> list[str]:
+            return [
+                type(getattr(r, "endpoint", None)).__name__
+                for r in mcp.mcp.http_app(path="/").routes
+            ]
+
+        assert "SelectiveAuth" in endpoints(selective)
+        assert "RequireAuthMiddleware" in endpoints(blanket)
+        assert "SelectiveAuth" not in endpoints(blanket)
+
+    # --------------------------------------------------------- tools mode
+
+    async def test_tools_mode_anonymous_discovery_and_public_call_pass(self):
+        host = self._mounted("tools")
+        async with http_client(host, base_url=self.BASE) as c:
+            sid = await open_session(c, self.PATH)
+            listing = await streamable_post(c, self.PATH, jsonrpc("tools/list"), session_id=sid)
+            assert listing.status_code == 200
+            names = [t["name"] for t in rpc_messages(listing)[0]["result"]["tools"]]
+            assert {"list_users", "whoami"} <= set(names), names
+
+            call = await streamable_post(
+                c,
+                self.PATH,
+                jsonrpc("tools/call", {"name": "list_users", "arguments": {}}),
+                session_id=sid,
+            )
+            assert call.status_code == 200
+            assert _ok(call)
+
+    async def test_tools_mode_protected_call_gets_the_challenge(self):
+        host = self._mounted("tools")
+        async with http_client(host, base_url=self.BASE) as c:
+            sid = await open_session(c, self.PATH)
+            call = await streamable_post(
+                c,
+                self.PATH,
+                jsonrpc("tools/call", {"name": "whoami", "arguments": {}}),
+                session_id=sid,
+            )
+            assert call.status_code == 401
+            # fastmcp's own challenge: resource metadata pointer, no error attr (RFC 6750 §3.1)
+            www = call.headers["www-authenticate"]
+            assert www.startswith("Bearer ")
+            assert f'resource_metadata="{self.BASE}/.well-known/oauth-protected-resource"' in www
+            assert "error=" not in www
+
+            bad = await streamable_post(
+                c,
+                self.PATH,
+                jsonrpc("tools/call", {"name": "whoami", "arguments": {}}),
+                session_id=sid,
+                headers={"authorization": "Bearer not-a-token"},
+            )
+            assert bad.status_code == 401
+            assert 'error="invalid_token"' in bad.headers["www-authenticate"]
+
+    async def test_tools_mode_public_call_ignores_a_bad_token(self):
+        """A public call is not ours to judge: an invalid token on it is
+        never verified, so it passes — the challenge is per protected call."""
+        host = self._mounted("tools")
+        async with http_client(host, base_url=self.BASE) as c:
+            sid = await open_session(c, self.PATH)
+            call = await streamable_post(
+                c,
+                self.PATH,
+                jsonrpc("tools/call", {"name": "list_users", "arguments": {}}),
+                session_id=sid,
+                headers={"authorization": "Bearer not-a-token"},
+            )
+            assert call.status_code == 200
+
+    # ------------------------------------------------------ graphql modes
+
+    @pytest.mark.parametrize("mode", ["graphql", "progressive"])
+    async def test_document_level_gate(self, mode: str):
+        """Public document → anonymous 200; a document touching the protected
+        route — directly or mixed with public fields — → 401 for the WHOLE
+        call; discovery tools stay public."""
+        host = self._mounted(mode)
+        async with http_client(host, base_url=self.BASE) as c:
+            sid = await open_session(c, self.PATH)
+
+            public_body = jsonrpc(
+                "tools/call", {"name": "graphql_query", "arguments": {"query": PUBLIC_DOC}}
+            )
+            public = await streamable_post(c, self.PATH, public_body, session_id=sid)
+            assert public.status_code == 200
+            assert _ok(public)
+
+            if mode == "progressive":
+                domains = await streamable_post(
+                    c,
+                    self.PATH,
+                    jsonrpc("tools/call", {"name": "list_domains", "arguments": {}}),
+                    session_id=sid,
+                )
+                assert domains.status_code == 200
+
+            for doc in (PROTECTED_DOC, MIXED_DOC, ALIASED_DOC):
+                body = jsonrpc("tools/call", {"name": "graphql_query", "arguments": {"query": doc}})
+                call = await streamable_post(c, self.PATH, body, session_id=sid)
+                assert call.status_code == 401, doc
+                assert 'resource_metadata="' in call.headers["www-authenticate"]
+
+    # ------------------------------------------------------- mount flavours
+
+    async def test_auth_at_root_splices_the_selective_route(self):
+        host = FastAPI()
+        FastAPIMCP(
+            mixed_auth_app(),
+            mode="tools",
+            name="selective-api",
+            auth=self._provider(),
+            selective_auth=True,
+        ).mount_to(host, "/mcp", auth_at_root=True)
+        async with http_client(host, base_url=self.BASE) as c:
+            init = await streamable_post(c, "/mcp", jsonrpc("initialize"))
+            assert init.status_code == 200, "discovery is anonymous"
+            sid = init.headers["mcp-session-id"]
+            body = jsonrpc("tools/call", {"name": "whoami", "arguments": {}})
+            protected = await streamable_post(c, "/mcp", body, session_id=sid)
+            assert protected.status_code == 401
+            assert 'resource_metadata="' in protected.headers["www-authenticate"]
+            # the blanket mode is the contrast: with the flag off, initialize itself is challenged
+            blanket_host = FastAPI()
+            FastAPIMCP(mixed_auth_app(), auth=self._provider()).mount_to(
+                blanket_host, "/mcp", auth_at_root=True
+            )
+        async with http_client(blanket_host, base_url=self.BASE) as c:
+            init = await streamable_post(c, "/mcp", jsonrpc("initialize"))
+            assert init.status_code == 401
+
+    async def test_stateless_http_keeps_the_gate(self):
+        """stateless_http hands out no session: every POST stands alone, and
+        so does the gate (one decision per request)."""
+        host = self._mounted("tools", stateless_http=True)
+        async with http_client(host, base_url=self.BASE) as c:
+            init = await streamable_post(c, self.PATH, jsonrpc("initialize"))
+            assert init.status_code == 200
+            public = jsonrpc("tools/call", {"name": "list_users", "arguments": {}})
+            assert (await streamable_post(c, self.PATH, public)).status_code == 200
+            protected = jsonrpc("tools/call", {"name": "whoami", "arguments": {}})
+            assert (await streamable_post(c, self.PATH, protected)).status_code == 401
+
+
+PUBLIC_DOC = "{ iam { list_users { id } } }"
+PROTECTED_DOC = "{ iam { whoami { user } } }"
+MIXED_DOC = "{ iam { list_users { id } whoami { user } } }"
+ALIASED_DOC = "{ iam { me: whoami { user } } }"
+
+
+def _ok(response) -> bool:
+    """A tool call that ran: HTTP 200, no isError, and no failure envelope
+    (tools mode answers ``{"data": ...}``, the executor tools
+    ``{"success": true, "data": ...}`` — the latter reports failures in-band)."""
+    result = rpc_messages(response)[0]["result"]
+    if result.get("isError"):
+        return False
+    return json.loads(result["content"][0]["text"]).get("success", True) is True

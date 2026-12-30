@@ -632,3 +632,69 @@ class TestExtraResponsesIgnored:
         assert skips == []
         # the error model never becomes a GraphQL type: the field's type is Item
         assert routes[0].response_annotation is Item
+
+
+class TestRequiresAuth:
+    """``RouteInfo.requires_auth`` is derived at scan time from the route's
+    dependency tree: a ``SecurityBase`` dependency anywhere below the
+    endpoint marks the route protected — the same signal OpenAPI builds its
+    ``security:`` field from, so MCP-side selective auth needs no extra
+    declaration. A plain ``Depends`` that checks headers by hand is invisible
+    here exactly as it is to OpenAPI."""
+
+    def _app(self) -> FastAPI:
+        from fastapi import Depends, HTTPException, Security
+        from fastapi.security import APIKeyHeader, HTTPBearer
+
+        bearer = HTTPBearer(auto_error=True)
+        key = APIKeyHeader(name="x-api-key")
+
+        def get_user(creds=Depends(bearer)) -> str:
+            return creds.credentials
+
+        def manual_401(authorization: str | None = None) -> None:
+            if not authorization:
+                raise HTTPException(401)
+
+        def get_db() -> object:
+            return object()
+
+        app = FastAPI()
+
+        @app.get("/direct", response_model=ItemOut)
+        async def direct(k: str = Security(key)) -> ItemOut:
+            return ItemOut(id=1, name=k)
+
+        @app.get("/transitive", response_model=ItemOut)
+        async def transitive(user: str = Depends(get_user)) -> ItemOut:
+            return ItemOut(id=1, name=user)
+
+        @app.get("/manual", response_model=ItemOut)
+        async def manual(_=Depends(manual_401)) -> ItemOut:
+            return ItemOut(id=1, name="x")
+
+        @app.get("/db", response_model=ItemOut)
+        async def db(sess=Depends(get_db)) -> ItemOut:
+            return ItemOut(id=1, name="x")
+
+        @app.get("/open", response_model=ItemOut)
+        async def open_() -> ItemOut:
+            return ItemOut(id=1, name="x")
+
+        return app
+
+    def test_security_dependency_marks_route_protected(self):
+        routes, skips = scan(self._app())
+        assert skips == []
+        by = {r.path: r.requires_auth for r in routes}
+        assert by == {
+            "/direct": True,  # Security(...)
+            "/transitive": True,  # Depends(get_user) -> Depends(HTTPBearer)
+            "/manual": False,  # hand-rolled 401 in a plain Depends: blind spot
+            "/db": False,  # plain dependency, no auth
+            "/open": False,
+        }
+
+    def test_readiness_counts_protected_routes(self):
+        report = RouterScanner(self._app()).readiness()
+        assert report.protected == 2
