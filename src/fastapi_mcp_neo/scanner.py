@@ -151,6 +151,11 @@ class RouteInfo:
     # OpenAPI's ``security:`` field is built from. Selective MCP auth
     # challenges exactly these routes; nothing else needs declaring.
     requires_auth: bool = False
+    # OpenAPI operationId, when the route declares one (FastAPI stores it
+    # only for ``operation_id=`` / ``generate_unique_id_function``). Tools
+    # mode may name tools after it (``name_from="operation_id"``); the
+    # GraphQL field name is always the function name.
+    operation_id: str | None = None
     # Output classification computed once at scan time (_classify_output):
     # the single source the startup notice, ReadinessReport, and the SDL
     # field note all read.
@@ -848,6 +853,10 @@ class RouterScanner:
         # OpenAPI's `deprecated: true` becomes GraphQL-native deprecation.
         deprecated = bool(getattr(route, "deprecated", False))
         requires_auth = _has_security_dependency(route.dependant)
+        raw_operation_id = getattr(route, "operation_id", None)
+        operation_id = (
+            raw_operation_id if isinstance(raw_operation_id, str) and raw_operation_id else None
+        )
         return RouteInfo(
             route=route,
             method=method,
@@ -864,6 +873,7 @@ class RouterScanner:
             domains=domains_for(str_tags, route.path),
             force=force,
             requires_auth=requires_auth,
+            operation_id=operation_id,
             output=_classify_output(
                 response_annotation, response_filter, typevar_response, param_reasons
             ),

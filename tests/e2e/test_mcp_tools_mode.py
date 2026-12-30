@@ -703,3 +703,43 @@ class TestServerErrorIsError:
         async with Client(mcp.mcp) as client:
             with pytest.raises(ToolError, match="500"):
                 await client.call_tool("boom", {})
+
+
+class TestToolNames:
+    """``name_from`` picks the vocabulary tool names start from; the
+    registered names are what ``list_tools`` advertises and what
+    ``call_tool`` accepts."""
+
+    @staticmethod
+    def _app() -> FastAPI:
+        from tests.support.models import UserOut
+
+        app = FastAPI()
+
+        @app.get(
+            "/users",
+            response_model=list[UserOut],
+            tags=["iam"],
+            operation_id="list_users_users_get",
+        )
+        async def list_users() -> list[UserOut]:
+            return []
+
+        @app.get("/me", response_model=UserOut, tags=["iam"])  # no operation_id
+        async def me() -> UserOut:
+            return UserOut(id=1, name="a", email="a@x.io")
+
+        return app
+
+    async def test_operation_id_names_the_tools_and_calls_accept_them(self):
+        mcp = FastAPIMCP(self._app(), name="by-id", mode="tools", name_from="operation_id")
+        async with Client(mcp.mcp) as client:
+            names = {t.name for t in await client.list_tools()}
+            assert names == {"list_users_users_get", "me"}, "absent operation_id -> function name"
+            result = await client.call_tool("list_users_users_get", {})
+            assert not result.is_error
+
+    async def test_default_is_function_names(self):
+        mcp = FastAPIMCP(self._app(), name="by-fn", mode="tools")
+        async with Client(mcp.mcp) as client:
+            assert {t.name for t in await client.list_tools()} == {"list_users", "me"}

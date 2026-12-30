@@ -25,7 +25,7 @@ import logging
 import re
 import textwrap
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from graphql import (
     GraphQLEnumType,
@@ -39,8 +39,11 @@ from graphql import (
     is_non_null_type,
 )
 
-from fastapi_mcp_neo.handler import RouterGraphQLHandler
+from fastapi_mcp_neo.handler import GQLMCPConfigError, RouterGraphQLHandler
 from fastapi_mcp_neo.mcp.tools import DESTRUCTIVE, READ_ONLY, per_call_passthrough_headers
+
+if TYPE_CHECKING:
+    from fastapi_mcp_neo.scanner import RouteInfo
 
 logger = logging.getLogger(__name__)
 
@@ -384,15 +387,18 @@ def _path_segments(path: str) -> list[str]:
     return segs
 
 
-def _resolve_tool_names(entries: list[tuple[Any, Any, tuple[str, ...]]]) -> list[str]:
+def _resolve_tool_names(
+    entries: list[tuple[Any, Any, tuple[str, ...]]], base_of: ToolNameStrategy
+) -> list[str]:
     """One tool name per entry, unique across the registry.
 
     Identity escalation ladder, per the route's own keys:
-      1. field_name (function name) — the common case, zero pollution
-      2. domain path + field name — resolves every schema-level collision
+      1. base name (``base_of(route)``: function name, or operationId with
+         ``name_from="operation_id"``) — the common case, zero pollution
+      2. domain path + base name — resolves every schema-level collision
          (same-domain duplicates fail fast at scan, so real collisions are
          always cross-domain)
-      3. field name + method + path — the canonical identity (method+path
+      3. base name + method + path — the canonical identity (method+path
          is the only globally unique key a route has)
       4. numeric suffix — pathological residue
 
@@ -402,7 +408,7 @@ def _resolve_tool_names(entries: list[tuple[Any, Any, tuple[str, ...]]]) -> list
     """
     from collections import Counter
 
-    bases = Counter(e[0].field_name for e in entries)
+    bases = Counter(base_of(e[0]) for e in entries)
     used: set[str] = set()
     names: list[str] = []
     groups: dict[str, list[str]] = {}
@@ -423,12 +429,12 @@ def _resolve_tool_names(entries: list[tuple[Any, Any, tuple[str, ...]]]) -> list
     # FIRST, so a ladder can never steal a unique name from its owner).
     resolved: dict[int, str] = {}
     for i, (route, _field, _dp) in enumerate(entries):
-        if bases[route.field_name] == 1:
-            resolved[i] = _finalize(route.field_name, route)
+        if bases[base_of(route)] == 1:
+            resolved[i] = _finalize(base_of(route), route)
     # Pass 2 — colliding groups skip level 1 symmetrically (no
     # first-comes-keeps-the-bare-name asymmetry) and escalate by identity.
     for i, (route, _field, domain_path) in enumerate(entries):
-        base = route.field_name
+        base = base_of(route)
         if bases[base] == 1:
             continue
         groups.setdefault(base, [])
@@ -450,10 +456,38 @@ def _resolve_tool_names(entries: list[tuple[Any, Any, tuple[str, ...]]]) -> list
     names = [resolved[i] for i in range(len(entries))]
     for base, members in groups.items():
         logger.warning(
-            "tools mode: %d routes share the function name %r; tools "
+            "tools mode: %d routes share the tool name base %r; tools "
             "disambiguated — %s", len(members), base, "; ".join(members),
         )
     return names
+
+
+#: ``(RouteInfo) -> base tool name``: the first rung of the collision ladder.
+ToolNameStrategy = Callable[["RouteInfo"], str]
+
+#: ``"function"`` (endpoint name, default) | ``"operation_id"`` (OpenAPI
+#: operationId, function name when absent) | a callable over ``RouteInfo``.
+NameFrom = Literal["function", "operation_id"] | ToolNameStrategy
+
+
+def tool_name_strategy(name_from: NameFrom) -> ToolNameStrategy:
+    """Resolve ``name_from`` to the strategy the ladder starts from.
+
+    Raises ``GQLMCPConfigError`` for an unknown string — at construction,
+    before any tool is planned."""
+    if callable(name_from):
+        return name_from
+    if name_from == "function":
+        return lambda route: route.field_name
+    if name_from == "operation_id":
+        # FastAPI stores operation_id only when the route declares one; the
+        # function name is the documented fallback (no warning: absent is
+        # the common case, not an error).
+        return lambda route: route.operation_id or route.field_name
+    raise GQLMCPConfigError(
+        f"unknown name_from {name_from!r}: expected 'function', 'operation_id' "
+        "or a callable (RouteInfo) -> str"
+    )
 
 
 #: One tools-mode tool before registration: (route, schema field, domain
@@ -463,9 +497,12 @@ def _resolve_tool_names(entries: list[tuple[Any, Any, tuple[str, ...]]]) -> list
 ToolPlan = list[tuple[Any, Any, tuple[str, ...], str]]
 
 
-def plan_route_tools(handler: RouterGraphQLHandler) -> ToolPlan:
+def plan_route_tools(
+    handler: RouterGraphQLHandler, *, name_from: NameFrom = "function"
+) -> ToolPlan:
     """Resolve every tool tools mode would register, without registering.
 
+    ``name_from`` picks the base vocabulary (see ``tool_name_strategy``).
     Domain structure is INERT here (the agent never writes documents),
     so the plan iterates the ROUTE list and follows each route's domain
     path — already split on multi-segment tags at scan time ("iam:users"
@@ -511,7 +548,7 @@ def plan_route_tools(handler: RouterGraphQLHandler) -> ToolPlan:
             continue
         entries.append((route, field, domain_path))
 
-    names = _resolve_tool_names(entries)
+    names = _resolve_tool_names(entries, tool_name_strategy(name_from))
     return [
         (route, field, domain_path, name)
         for (route, field, domain_path), name in zip(entries, names, strict=False)

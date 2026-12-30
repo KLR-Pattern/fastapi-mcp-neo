@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import FastAPI
 
@@ -21,6 +21,9 @@ logger = logging.getLogger(__name__)
 # the catalog size where the constant-catalog modes take over.
 PROGRESSIVE_THRESHOLD = 25
 TOOLS_THRESHOLD = 50
+
+if TYPE_CHECKING:
+    from fastapi_mcp_neo.mcp.route_tools import NameFrom
 
 # Default initialize-time guidance for tools mode (user-supplied
 # instructions win): measured agent behavior is to omit optional
@@ -151,6 +154,16 @@ class FastAPIMCP:
             only (in-memory clients bypass ASGI). Default False: with an
             ``auth=`` provider and no ``selective_auth``, the whole endpoint
             needs a token as before.
+        name_from: ``tools`` mode only — the vocabulary tool names start
+            from: ``"function"`` (default; the endpoint function name,
+            i.e. the GraphQL field name), ``"operation_id"`` (the OpenAPI
+            operationId when the route declares one, function name
+            otherwise), or a callable ``(RouteInfo) -> str``. It feeds the
+            first rung of the collision ladder; collisions still escalate
+            by domain prefix, then method + path. fastapi_mcp migration:
+            ``"operation_id"`` reproduces its ``list_notes_notes_get``-style
+            names. Ignored in ``graphql``/``progressive`` (no tool per
+            route). An unknown value fails at construction.
     """
 
     def __init__(
@@ -173,6 +186,7 @@ class FastAPIMCP:
         max_depth: int | None = 10,
         document_cache_size: int = 128,
         selective_auth: bool = False,
+        name_from: NameFrom = "function",
     ) -> None:
         if selective_auth and auth is None:
             raise GQLMCPConfigError(
@@ -180,6 +194,12 @@ class FastAPIMCP:
                 "the 401 challenge. Pass auth=<AuthProvider> or drop selective_auth."
             )
         self._selective_auth = selective_auth
+        # Validated here, at construction, whatever the mode: an unknown
+        # strategy is a typo, and a typo should fail before anything is built.
+        from fastapi_mcp_neo.mcp.route_tools import tool_name_strategy
+
+        self._name_from = name_from
+        tool_name_strategy(name_from)  # raises on an unknown value
         self._mode = mode
         self._instructions = instructions
         self._progressive_threshold = progressive_threshold
@@ -269,7 +289,7 @@ class FastAPIMCP:
             )
 
             gate = (
-                tools_mode_gate(self._handler)
+                tools_mode_gate(self._handler, self._name_from)
                 if self._resolved_mode == "tools"
                 else document_gate(self._handler)
             )
@@ -282,7 +302,7 @@ class FastAPIMCP:
             from fastapi_mcp_neo.mcp.route_tools import plan_route_tools, register_route_tools
 
             # One plan for the gate's protected-name set and registration.
-            plan = plan_route_tools(self._handler)
+            plan = plan_route_tools(self._handler, name_from=self._name_from)
             register_route_tools(mcp, self._handler, allow_mutation=allow_mutation, plan=plan)
         elif self._resolved_mode == "progressive":
             from fastapi_mcp_neo.mcp.progressive_tools import register_progressive_tools

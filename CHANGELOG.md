@@ -29,6 +29,18 @@
   FastAPI's security dependency remains the authorization authority.
   `ReadinessReport.protected` counts the routes that will be challenged.
   Default `False`: existing behaviour, SDL and tool names are unchanged.
+- **`FastAPIMCP(..., name_from=...)` — tools-mode tool names from the
+  OpenAPI operationId (#12, first half).** `"function"` (default, today's
+  behaviour), `"operation_id"` (the route's `operation_id` when it declares
+  one, function name otherwise — FastAPI stores it only for
+  `operation_id=` / `generate_unique_id_function`, so absent is the common
+  case and no warning is raised), or a callable `(RouteInfo) -> str`. The
+  strategy feeds the first rung of the existing collision ladder; domain
+  prefix, method + path and numeric suffix still resolve collisions, and
+  the selective-auth gate keys protected routes by the same final names.
+  `RouteInfo.operation_id` exposes the value. An unknown `name_from` fails
+  at construction. fastapi_mcp migration: `"operation_id"` reproduces its
+  `list_notes_notes_get`-style tool names.
 
 ## 0.19.0 (2026-10-25)
 

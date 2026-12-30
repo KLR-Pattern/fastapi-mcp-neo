@@ -167,7 +167,11 @@ The shape follows two rules:
   path segment, so every field has a group.
 - **Function names name the leaves** — `async def list_products` becomes
   `list_products`, your own vocabulary with no URL reconstruction. Two routes
-  sharing a function name fail fast with `DuplicateFieldError`.
+  sharing a function name fail fast with `DuplicateFieldError`. In `tools`
+  mode the tool names start from the same function name unless
+  `name_from="operation_id"` (the OpenAPI operationId, function name when
+  the route declares none) or a callable `(RouteInfo) -> str` is given;
+  collisions escalate by domain prefix, then method + path, in every case.
 
 <details>
 <summary><b>Rules worth knowing</b> — mutation gating &amp; ordering, recursive true-depth, the unroll limit, route filters, tag semantics</summary>
@@ -607,7 +611,7 @@ the same one-tool-per-route shape with a typed soul:
 | `include_operations=["get_note"]` | `include_tags=[...]` (path globs are deprecated) |
 | `mcp.mount()` (lifespan never fires [#256](https://github.com/tadata-org/fastapi_mcp/issues/256); requests hang [#259](https://github.com/tadata-org/fastapi_mcp/issues/259)) | `mount_to(app, "/mcp")` — lifespan chained, e2e-tested |
 | `AuthConfig` | `auth=` (TokenVerifier gate / OAuth provider) + `passthrough_headers` — each caller acts as themselves |
-| tool names from `operation_id` (`list_notes_notes_get`) | tool names from function names (`list_notes`) |
+| tool names from `operation_id` (`list_notes_notes_get`) | tool names from function names (`list_notes`), or `name_from="operation_id"` to keep yours |
 | whole-payload responses, no output types | `fields` projection (`{ id title }`) + typed `output_schema` |
 | every tool shows as "write" (no annotations [#252](https://github.com/tadata-org/fastapi_mcp/issues/252)) | readOnlyHint / destructiveHint derived from the HTTP method |
 

@@ -698,3 +698,25 @@ class TestRequiresAuth:
     def test_readiness_counts_protected_routes(self):
         report = RouterScanner(self._app()).readiness()
         assert report.protected == 2
+
+
+class TestOperationId:
+    """``RouteInfo.operation_id`` carries the OpenAPI operationId through, for
+    tool naming (``name_from="operation_id"``). FastAPI stores it only when
+    the route declares it (or ``generate_unique_id_function`` is set); absent
+    means ``None`` — the tools-mode strategy falls back to the function name."""
+
+    def test_declared_operation_id_is_captured(self):
+        app = FastAPI()
+
+        @app.get("/a", response_model=ItemOut, operation_id="items_a_get")
+        async def a() -> ItemOut:
+            return ItemOut(id=1, name="x")
+
+        @app.get("/b", response_model=ItemOut)
+        async def b() -> ItemOut:
+            return ItemOut(id=1, name="x")
+
+        routes, skips = scan(app)
+        assert skips == []
+        assert {r.path: r.operation_id for r in routes} == {"/a": "items_a_get", "/b": None}
