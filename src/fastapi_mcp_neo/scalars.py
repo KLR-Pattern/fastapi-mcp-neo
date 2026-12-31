@@ -67,6 +67,26 @@ GraphQLDecimal = GraphQLScalarType(
 )
 
 
+# Pydantic's constrained wrappers that ride JSON as plain strings (URLs,
+# emails) or ISO datetimes (the constrained datetime classes). Looked up by
+# name: which of them exist varies across pydantic 2.x.
+_PYDANTIC_STRING_WRAPPERS = ("AnyUrl", "EmailStr")
+_PYDANTIC_DATETIME_WRAPPERS = ("AwareDatetime", "NaiveDatetime", "PastDatetime", "FutureDatetime")
+
+
+def _pydantic_wrapper_map() -> dict[Any, GraphQLScalarType]:
+    import pydantic
+
+    mapping: dict[Any, GraphQLScalarType] = {}
+    for name in _PYDANTIC_STRING_WRAPPERS:
+        if isinstance(getattr(pydantic, name, None), type):
+            mapping[getattr(pydantic, name)] = GraphQLString
+    for name in _PYDANTIC_DATETIME_WRAPPERS:
+        if isinstance(getattr(pydantic, name, None), type):
+            mapping[getattr(pydantic, name)] = GraphQLDateTime
+    return mapping
+
+
 SCALAR_MAP: dict[Any, GraphQLScalarType] = {
     int: GraphQLInt,
     str: GraphQLString,
@@ -77,6 +97,7 @@ SCALAR_MAP: dict[Any, GraphQLScalarType] = {
     time: GraphQLTime,
     uuid.UUID: GraphQLUUID,
     Decimal: GraphQLDecimal,
+    **_pydantic_wrapper_map(),
 }
 
 

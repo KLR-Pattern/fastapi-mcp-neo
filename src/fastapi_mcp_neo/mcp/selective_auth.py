@@ -54,6 +54,7 @@ from fastapi_mcp_neo.mcp.doc_guard import leaf_index, routes_touched
 
 if TYPE_CHECKING:
     from fastapi_mcp_neo.handler import RouterGraphQLHandler
+    from fastapi_mcp_neo.mcp.route_tools import NameFrom
 
 #: ``(tools/call params) -> bool``: does this call touch a protected route?
 Protected = Callable[[dict[str, Any]], bool]
@@ -93,11 +94,14 @@ class SelectiveAuth(RequireAuthMiddleware):
         await super().__call__(scope, receive, send)
 
 
-def tools_mode_gate(handler: RouterGraphQLHandler) -> Protected:
-    """Gate for ``tools`` mode: the called tool's final name is protected."""
+def tools_mode_gate(handler: RouterGraphQLHandler, name_from: NameFrom = "function") -> Protected:
+    """Gate for ``tools`` mode: the called tool's final name is protected.
+    ``name_from`` must match the registration's — the protected set is keyed
+    by the names clients actually call."""
     from fastapi_mcp_neo.mcp.route_tools import plan_route_tools
 
-    protected = {name for route, _f, _d, name in plan_route_tools(handler) if route.requires_auth}
+    plan = plan_route_tools(handler, name_from=name_from)
+    protected = {name for route, _f, _d, name in plan if route.requires_auth}
     return lambda params: params.get("name") in protected
 
 
@@ -121,14 +125,14 @@ def document_gate(handler: RouterGraphQLHandler) -> Protected:
     return is_protected
 
 
-def build_selective_mcp(
-    *, name: str, auth: Any, instructions: str | None, is_protected: Protected
-) -> Any:
+def build_selective_mcp(*, is_protected: Protected, **fastmcp_kwargs: Any) -> Any:
     """A ``FastMCP`` whose ``http_app()`` swaps in the selective middleware.
 
     ``http_app()`` is the single hook every serving path goes through —
     ``run()`` builds it internally and both ``mount_to()`` flavours call it —
-    so one override covers them all."""
+    so one override covers them all. ``fastmcp_kwargs`` are the ``FastMCP``
+    constructor arguments (``name``, ``auth``, ``instructions``, and any
+    ``fastmcp_kwargs=`` the user passed)."""
     from fastmcp import FastMCP
 
     class _SelectiveFastMCP(FastMCP):
@@ -143,7 +147,7 @@ def build_selective_mcp(
                 )
             return app
 
-    return _SelectiveFastMCP(name, auth=auth, instructions=instructions)
+    return _SelectiveFastMCP(**fastmcp_kwargs)
 
 
 def swap_auth_middleware(app: Any, is_protected: Protected) -> int:

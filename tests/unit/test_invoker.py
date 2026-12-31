@@ -6,6 +6,8 @@ through handler.execute lives in integration/test_handler_runtime.py.
 """
 
 from contextlib import asynccontextmanager
+from http.cookies import SimpleCookie
+from typing import Any
 
 import pytest
 from fastapi import FastAPI
@@ -13,12 +15,14 @@ from graphql import GraphQLError
 
 from fastapi_mcp_neo.invoker import (
     GQLMCPRuntimeError,
+    HeaderContext,
     RouteInvoker,
     _render_param,
     build_request,
     filter_passthrough_headers,
+    resolve_extra_headers,
 )
-from fastapi_mcp_neo.scanner import RouterScanner
+from fastapi_mcp_neo.scanner import RouteInfo, RouterScanner
 from tests.support.models import ItemCreate, ItemOut
 
 
@@ -106,6 +110,60 @@ class TestBuildRequest:
         r = route_for(app, "GET", "/items/{item_id}")
         with pytest.raises(GraphQLError, match="path parameter 'item_id'"):
             build_request(r, {})
+
+
+class TestBuildRequestHeaders:
+    """Required Header()/Cookie() parameters become outbound headers (the
+    wire name, lowercased) and one joined `cookie` header — below the
+    passthrough/hook layer, so that layer still wins on a clash."""
+
+    @staticmethod
+    def _route(method: str, path: str) -> RouteInfo:
+        from tests.support.apps import header_args_app
+
+        routes, _ = RouterScanner(header_args_app(), allow_mutation=True).scan()
+        return next(r for r in routes if r.method == method and r.path == path)
+
+    def test_headers_rendered_with_lowercase_wire_names(self):
+        r = self._route("POST", "/pay")
+        plan = build_request(
+            r,
+            {"idempotency-key": "k-1", "retries": 3},  # keyed by WIRE name (the resolver renames)
+            {"authorization": "Bearer jwt-alice"},  # the optional one rides passthrough
+        )
+        assert plan.headers["idempotency-key"] == "k-1"  # wire name, lowercase
+        assert plan.headers["retries"] == "3"  # int -> str
+        assert plan.headers["authorization"] == "Bearer jwt-alice"
+
+    def test_enum_header_renders_its_value(self):
+        r = self._route("GET", "/region")
+        Region = next(p.annotation for p in r.header_params if p.name == "X-Region")
+        plan = build_request(r, {"X-Region": Region.us, "raw_name": "kept"})
+        assert plan.headers["x-region"] == "us"
+        assert plan.headers["raw_name"] == "kept"  # convert_underscores=False respected
+
+    def test_cookies_join_into_one_header_with_quoting(self):
+        r = self._route("GET", "/prefs")
+        plan = build_request(r, {"sid": "abc", "theme": "dark mode;vip"})
+        # serialized by http.cookies; the server-side parser (Starlette uses
+        # the same) decodes the escape back to the original value
+        jar = SimpleCookie(plan.headers["cookie"])
+        assert {k: m.value for k, m in jar.items()} == {"sid": "abc", "theme": "dark mode;vip"}
+        assert plan.headers["cookie"].startswith("sid=abc; ")
+
+    def test_hook_layer_wins_over_a_header_argument(self):
+        r = self._route("POST", "/pay")
+        plan = build_request(
+            r, {"idempotency-key": "arg", "retries": 1}, {"idempotency-key": "server"}
+        )
+        assert plan.headers["idempotency-key"] == "server"
+
+    def test_missing_required_header_is_a_field_error(self):
+        r = self._route("POST", "/pay")
+        with pytest.raises(
+            GraphQLError, match="Missing required header parameter 'idempotency-key'"
+        ):
+            build_request(r, {"retries": 1})
 
 
 class TestLifecycle:
@@ -304,3 +362,74 @@ class TestResponseBodyShapes:
         message = exc.value.message
         assert message.endswith("…"), "the overflow must be visibly truncated"
         assert "x" * 600 not in message
+
+
+class TestResolveExtraHeaders:
+    """The server-side ``extra_headers`` hook: merged OVER the passthrough
+    headers (hook wins), names lowercased, protocol headers refused, and
+    fed a ``HeaderContext`` that sees every inbound header and the verified
+    access token — ``{}`` / ``None`` without an HTTP request."""
+
+    @staticmethod
+    def _route() -> RouteInfo:
+        app = FastAPI()
+
+        @app.get("/x", response_model=ItemOut)
+        async def x() -> ItemOut:
+            return ItemOut(id=1, name="x")
+
+        routes, _ = RouterScanner(app).scan()
+        return routes[0]
+
+    async def test_sync_hook_wins_over_passthrough(self):
+        calls: list[HeaderContext] = []
+
+        def hook(ctx: HeaderContext) -> dict[str, str]:
+            calls.append(ctx)
+            return {"X-Tenant": "server", "x-added": 42}
+
+        merged = await resolve_extra_headers(hook, self._route(), {"x-tenant": "caller"})
+        assert merged == {"x-tenant": "server", "x-added": "42"}
+        (ctx,) = calls
+        assert ctx.route.path == "/x"
+        assert ctx.passthrough == {"x-tenant": "caller"}
+        assert ctx.inbound == {} and ctx.access_token is None  # no HTTP request here
+
+    async def test_async_hook_is_awaited(self):
+        async def hook(ctx: HeaderContext) -> dict[str, str]:
+            return {"x-a": "1"}
+
+        assert await resolve_extra_headers(hook, self._route(), None) == {"x-a": "1"}
+
+    async def test_protocol_headers_are_refused(self):
+        hook = lambda ctx: {"content-type": "text/plain", "Accept": "x/y", "x-ok": "1"}  # noqa: E731
+        assert await resolve_extra_headers(hook, self._route(), None) == {"x-ok": "1"}
+
+    async def test_access_token_comes_from_fastmcp_context(self, monkeypatch):
+        import fastmcp.server.dependencies as deps
+
+        sentinel = object()
+        monkeypatch.setattr(deps, "get_access_token", lambda: sentinel)
+        seen: list[Any] = []
+        hook = lambda ctx: seen.append(ctx.access_token) or {}  # noqa: E731
+        await resolve_extra_headers(hook, self._route(), None)
+        assert seen == [sentinel]
+
+    async def test_raising_hook_names_the_route(self):
+        def boom(ctx: HeaderContext) -> dict[str, str]:
+            raise RuntimeError("token exchange down")
+
+        with pytest.raises(
+            GQLMCPRuntimeError, match=r"extra_headers hook failed for GET /x: token exchange"
+        ):
+            await resolve_extra_headers(boom, self._route(), None)
+
+    async def test_non_mapping_result_is_rejected(self):
+        with pytest.raises(GQLMCPRuntimeError, match="expected a mapping"):
+            await resolve_extra_headers(lambda ctx: ["x"], self._route(), None)
+
+    async def test_without_passthrough_the_hook_stands_alone(self):
+        assert await resolve_extra_headers(lambda ctx: {"x-a": "1"}, self._route(), None) == {
+            "x-a": "1"
+        }
+        assert await resolve_extra_headers(lambda ctx: {}, self._route(), None) == {}

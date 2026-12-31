@@ -12,8 +12,10 @@ from graphql import (
     GraphQLInputObjectType,
     GraphQLNonNull,
     GraphQLObjectType,
+    GraphQLScalarType,
+    print_schema,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from fastapi_mcp_neo.type_builder import (
     TypeBuilder,
@@ -355,3 +357,170 @@ class TestNameCollisions:
         assert second.name == "Item_other"
         third = b.output_type(same_tail.Item).of_type
         assert third.name == "Item_other_2"
+
+
+class TestPydanticWrappers:
+    """Issue #21: pydantic's URL family, email and constrained-datetime
+    wrappers used to degrade to the JSON scalar ("HttpUrl has no GraphQL
+    mapping"). They ride JSON as strings / ISO datetimes, so they map to
+    String / DateTime — and a mapped BASE class covers its whole family."""
+
+    @pytest.mark.parametrize(
+        "annotation,expected",
+        [
+            ("HttpUrl", "String"),
+            ("AnyHttpUrl", "String"),
+            ("AnyUrl", "String"),
+            ("FileUrl", "String"),
+            ("EmailStr", "String"),
+            ("AwareDatetime", "DateTime"),
+            ("PastDatetime", "DateTime"),
+        ],
+    )
+    def test_wrappers_map_natively(self, annotation, expected):
+        import pydantic
+
+        t = TypeBuilder()
+        ann = getattr(pydantic, annotation)
+        assert render(t.output_type(ann)) == f"{expected}!"
+        assert render(t.input_type(ann)) == expected
+
+    def test_subclass_inherits_the_base_mapping(self):
+        import pydantic
+
+        class MyUrl(pydantic.AnyUrl):
+            pass
+
+        assert render(TypeBuilder().output_type(MyUrl)) == "String!"
+
+    def test_no_degradation_for_a_model_of_wrappers(self):
+        from fastapi import FastAPI
+        from pydantic import AnyHttpUrl, AwareDatetime, EmailStr, HttpUrl
+
+        from fastapi_mcp_neo.scanner import RouterScanner
+
+        class Profile(BaseModel):
+            site: HttpUrl
+            avatar: AnyHttpUrl
+            email: EmailStr
+            seen_at: AwareDatetime
+
+        app = FastAPI()
+
+        @app.get("/p", response_model=Profile)
+        async def p() -> Profile:
+            raise NotImplementedError
+
+        report = RouterScanner(app).readiness()
+        assert report.degraded_fields == () and report.skips == ()
+
+    def test_unsupported_message_names_the_new_families(self):
+        with pytest.raises(UnsupportedFieldTypeError, match="URLs/emails and constrained"):
+            TypeBuilder().output_type(type("Opaque", (), {}))
+
+
+class Arbitrary(BaseModel):
+    """Pydantic must accept the application type before the bridge sees it."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+
+class Money:
+    """An application type the bridge cannot know: value + currency."""
+
+    def __init__(self, amount: str, currency: str) -> None:
+        self.amount, self.currency = amount, currency
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Money) and (self.amount, self.currency) == (
+            other.amount,
+            other.currency,
+        )
+
+
+def _money_scalar() -> GraphQLScalarType:
+    return GraphQLScalarType(
+        name="Money",
+        serialize=lambda m: f"{m.amount} {m.currency}",
+        parse_value=lambda v: Money(*str(v).split(" ")),
+    )
+
+
+class TestCustomScalars:
+    """``custom_scalars`` registers application scalars ahead of the built-in
+    map — exact annotation first, then by subclass — without touching a
+    field's shape (Optional / list / union are still the bridge's)."""
+
+    def test_unregistered_type_still_degrades_to_json_in_a_model(self):
+        class Wallet(Arbitrary):
+            balance: Money
+
+        t = TypeBuilder()
+        # inside a model the unmappable field degrades audibly
+        out = t.bare_output_type(Wallet)
+        assert render(out.fields["balance"].type) == "JSON!"
+        assert [d for d in t.degraded_fields if d[0] == "Wallet.balance"]
+
+    def test_registered_type_maps_both_ways(self):
+        t = TypeBuilder(custom_scalars={Money: _money_scalar()})
+        assert render(t.output_type(Money)) == "Money!"
+        assert render(t.input_type(Money)) == "Money"
+
+    def test_registered_type_keeps_structural_wrappers(self):
+        t = TypeBuilder(custom_scalars={Money: _money_scalar()})
+        assert render(t.output_type(Money | None)) == "Money"
+        assert render(t.output_type(list[Money])) == "[Money!]!"
+
+    def test_model_field_keeps_typing_instead_of_degrading(self):
+        class Wallet(Arbitrary):
+            balance: Money
+            backup: Money | None = None
+
+        t = TypeBuilder(custom_scalars={Money: _money_scalar()})
+        out = t.bare_output_type(Wallet)
+        assert render(out.fields["balance"].type) == "Money!"
+        assert render(out.fields["backup"].type) == "Money"
+        assert t.degraded_fields == []
+
+    def test_exact_registration_overrides_a_builtin(self):
+        loud = GraphQLScalarType(name="LoudDateTime", serialize=lambda v: str(v).upper())
+        t = TypeBuilder(custom_scalars={datetime: loud})
+        assert render(t.output_type(datetime)) == "LoudDateTime!"
+
+    def test_base_class_registration_covers_the_hierarchy(self):
+        t = TypeBuilder(custom_scalars={Money: _money_scalar()})
+
+        class Tip(Money):
+            pass
+
+        assert render(t.output_type(Tip)) == "Money!"
+
+    def test_newtype_key_resolves_by_identity(self):
+        from typing import NewType
+
+        Sku = NewType("Sku", str)
+        sku = GraphQLScalarType(name="Sku", serialize=str, parse_value=str)
+        t = TypeBuilder(custom_scalars={Sku: sku})
+        assert render(t.output_type(Sku)) == "Sku!"
+
+    def test_scanner_and_handler_honour_the_registration(self):
+        from fastapi import FastAPI
+
+        from fastapi_mcp_neo.handler import RouterGraphQLHandler
+        from fastapi_mcp_neo.scanner import RouterScanner
+
+        class Wallet(Arbitrary):
+            balance: Money
+
+        app = FastAPI()
+
+        @app.get("/w", response_model=Wallet)
+        async def w() -> Wallet:
+            raise NotImplementedError
+
+        degraded = RouterScanner(app).readiness().degraded_fields
+        assert [d for d in degraded if d[0] == "Wallet.balance"]
+        clean = RouterScanner(app, custom_scalars={Money: _money_scalar()}).readiness()
+        assert clean.degraded_fields == ()
+        handler = RouterGraphQLHandler(app, custom_scalars={Money: _money_scalar()})
+        assert "scalar Money" in print_schema(handler.schema)

@@ -167,7 +167,11 @@ The shape follows two rules:
   path segment, so every field has a group.
 - **Function names name the leaves** — `async def list_products` becomes
   `list_products`, your own vocabulary with no URL reconstruction. Two routes
-  sharing a function name fail fast with `DuplicateFieldError`.
+  sharing a function name fail fast with `DuplicateFieldError`. In `tools`
+  mode the tool names start from the same function name unless
+  `name_from="operation_id"` (the OpenAPI operationId, function name when
+  the route declares none) or a callable `(RouteInfo) -> str` is given;
+  collisions escalate by domain prefix, then method + path, in every case.
 
 <details>
 <summary><b>Rules worth knowing</b> — mutation gating &amp; ordering, recursive true-depth, the unroll limit, route filters, tag semantics</summary>
@@ -273,7 +277,8 @@ aliases (`serialization_alias` first, then `alias`).
 | no return annotation, no `response_model` | same, plus the field description and a startup notice tell you to add one |
 | `response_model_exclude_unset` / `_exclude_defaults` / `_include` / `_exclude` / `by_alias=False` | filtering runs after validation, so per-field promises cannot hold; the notice names the kwarg |
 | returns a union (`Item \| Error`) | the union bridges as `JSON`; nested inside a model, only that field degrades |
-| a model field no GraphQL type can express (`metadata: SomeCustomClass`) | only that field bridges as `JSON` — the model keeps its structured fields; `readiness().degraded_fields` names it |
+| a model field no GraphQL type can express (`metadata: SomeCustomClass`) | only that field bridges as `JSON` — the model keeps its structured fields; `readiness().degraded_fields` names it. Or register a scalar for it: `FastAPIMCP(app, custom_scalars={Money: money_scalar})` maps the type (exact, then by subclass) ahead of the built-ins, both ways — `parse_value` on the way in, `serialize` back to the wire and out |
+| pydantic `HttpUrl` / `AnyHttpUrl` / `AnyUrl` / `FileUrl`, `EmailStr`, `AwareDatetime` / `PastDatetime` / `FutureDatetime` | `String` / `String` / `DateTime` — they ride JSON as strings and ISO datetimes, so nothing degrades; FastAPI still validates them on the way in |
 | takes a union parameter (`value: A \| B`) | the argument bridges as `JSON`; FastAPI validates whichever member arrives (a 422 surfaces as a field error) |
 | an **unbound TypeVar** at a route boundary (`def get() -> BareT`) | the route degrades to `JSON` with parameterize guidance in the SDL note and the report — still callable and audited |
 | an unannotated body parameter (`payload = Body(...)`) | bridges as a required `JSON` argument |
@@ -322,7 +327,7 @@ the schema predictable:
 | `deprecated=True` | GraphQL-native `@deprecated` — hidden from plain introspection, still executable; `exclude_deprecated=True` drops the route instead |
 | requiredness | BaseModel fields: pydantic's `is_required()`; TypedDicts: the required-key set; dataclasses: no `default` and no `default_factory`. A dataclass factory default carries no GraphQL default — calling the factory at build time would be a side effect |
 | `Field(exclude=True)` | never a GraphQL **output** field (it never serializes) but still a valid **input** field — exclude is serialization-only |
-| optional `Header()` / `Cookie()` params | never GraphQL arguments: optional ones are simply not sent, REQUIRED ones skip the route — credentials ride `passthrough_headers`, not arguments |
+| `Header()` / `Cookie()` params | REQUIRED ones become GraphQL arguments the caller fills (idempotency keys, API keys, session cookies): wire name by FastAPI's rules (`x_api_key` → `x-api-key`, `alias=` as is), cookies joined into one `cookie` header. Optional ones are not sent (the route keeps its default, or `passthrough_headers` forwards the caller's value). A wire name that collides with `passthrough_headers` skips the route with the fix in the reason — pick one source. Server-known headers (provenance, tenant) are neither: see the `extra_headers` hook |
 | `@app.api_route(methods=["GET", "POST"])` | the first verb in GET/POST/PUT/PATCH/DELETE priority wins; the dropped verbs are warned about |
 | HTTP verb | read/write classification (GET reads, writes carry `destructiveHint`); `@mcp_query` / `@mcp_mutation` override per route when the verb lies |
 | sync `def` endpoints | run through Starlette's anyio threadpool — transparent to the bridge |
@@ -378,6 +383,38 @@ mcp = FastAPIMCP(
 mcp.run()  # streamable HTTP, 127.0.0.1:8000 — mcp.run(host="0.0.0.0", port=9000)
 ```
 
+<details>
+<summary><b>Fitting into an existing service</b> — transport format, mounting shape, lifespan ownership, FastMCP construction</summary>
+
+- **`json_response=True`** on `run()` / `mount_to()` answers POSTs with plain
+  `application/json` instead of SSE (for gateways that buffer event streams;
+  GET streams and DELETE are unaffected). `stateless_http=True` composes with it.
+- **`mount_to(app, "/mcp", route_mode="route")`** registers ONE exact route
+  (`GET`/`POST`/`DELETE` at `/mcp`) whose endpoint is the MCP sub-app instead
+  of a prefix `Mount`. The sub-app's own middleware stack still wraps every
+  request (CORS, auth, the selective gate), host routes keep precedence, and
+  anything else under `/mcp/…` falls through to *your* 404 handlers — the fit
+  for services that own their error shape or already have an exact `/mcp`
+  route. `auth_at_root=True` always splices exact routes (plus OAuth routes at
+  the root).
+- **Lifespan**: Starlette never runs a mounted app's lifespan, and fastmcp's
+  session manager needs one, so `mount_to` chains the MCP sub-app's lifespan
+  into the host's (idempotently). `compose_lifespan=False` leaves the host
+  untouched; `mount_to` returns the sub-app, and `async with mcp.lifespan():`
+  runs *that* sub-app's lifespan yourself — exactly once. (The wrapped app's
+  lifespan is the invoker's: lazy on first call, or the host itself when you
+  mount into the same app.)
+- **`FastAPIMCP(app, fastmcp_kwargs={"mask_error_details": False, "version": "1.2"})`**
+  forwards constructor flags to the underlying `fastmcp.FastMCP` (`name`,
+  `auth`, `instructions` are the dedicated parameters and win).
+  **`fastmcp_factory=lambda **kw: MyFastMCP(**kw)`** builds the server
+  yourself (not combinable with `selective_auth`). Middleware can be added
+  after construction with `mcp.mcp.add_middleware(...)` — before
+  `mount_to` / `run` builds the transport, it is included. `mcp.http_app()`
+  exposes the configured ASGI app for integrating it by hand.
+
+</details>
+
 ### Modes
 
 Three shapes over one engine. Every mode executes through the **same
@@ -408,6 +445,18 @@ graphql_query:                                    get_stats()          (parallel
   { notes { get_note(note_id: 1) { title }
             get_stats { total } } }
 ```
+
+**`fields` in `tools` mode.** Omit it and the tool selects the route's
+whole type — every nested object level up to a budget derived from
+`max_depth` (so the generated document always fits the depth guard), and
+recursive types as one level of scalar subfields (`children { id }`),
+which makes the route return the whole subtree. A type deeper than the
+budget is **never returned partially**: the call is refused with a message
+naming `fields`, `max_selection_depth` and `max_depth`, and the tool's
+`fields` argument is advertised as required. `max_selection_depth` sets the
+budget explicitly (object levels below the field); the input and output
+schemas follow it, describing a capped object as such rather than as an
+unconstrained `object`.
 
 **Pick by how you control access** — that is the real axis:
 
@@ -607,7 +656,7 @@ the same one-tool-per-route shape with a typed soul:
 | `include_operations=["get_note"]` | `include_tags=[...]` (path globs are deprecated) |
 | `mcp.mount()` (lifespan never fires [#256](https://github.com/tadata-org/fastapi_mcp/issues/256); requests hang [#259](https://github.com/tadata-org/fastapi_mcp/issues/259)) | `mount_to(app, "/mcp")` — lifespan chained, e2e-tested |
 | `AuthConfig` | `auth=` (TokenVerifier gate / OAuth provider) + `passthrough_headers` — each caller acts as themselves |
-| tool names from `operation_id` (`list_notes_notes_get`) | tool names from function names (`list_notes`) |
+| tool names from `operation_id` (`list_notes_notes_get`) | tool names from function names (`list_notes`), or `name_from="operation_id"` to keep yours |
 | whole-payload responses, no output types | `fields` projection (`{ id title }`) + typed `output_schema` |
 | every tool shows as "write" (no annotations [#252](https://github.com/tadata-org/fastapi_mcp/issues/252)) | readOnlyHint / destructiveHint derived from the HTTP method |
 
@@ -768,6 +817,30 @@ scopes and identities themselves; the provider verifies the token only to
 decide whether to challenge. HTTP transport only: in-memory clients bypass
 ASGI and behave as without it. `readiness().protected` counts the routes
 that will be challenged.
+
+### Server-side headers: the `extra_headers` hook
+
+`passthrough_headers` is the *untrusted* side of the header boundary: a
+whitelist of what the caller may forward. `extra_headers` is the *trusted*
+side — a hook whose output rides every route call and is never filtered:
+
+```python
+async def extra_headers(ctx: HeaderContext) -> dict[str, str]:
+    # ctx.route, ctx.inbound (EVERY inbound header), ctx.passthrough, ctx.access_token
+    if ctx.access_token is not None:
+        return {"authorization": f"Bearer {await exchange(ctx.access_token)}"}
+    return {"x-service-provenance": "fastapi-mcp-neo", "x-tenant": ctx.inbound.get("x-tenant", "")}
+
+FastAPIMCP(app, extra_headers=extra_headers)
+```
+
+Merged **over** the passthrough set (the hook wins). Run once per route
+call, inside the resolver — concurrent sibling fields never share a
+result. Use it for audit/provenance markers, tenant headers the caller
+must not forge, or resolving an upstream credential from the token
+fastmcp's provider verified (`ctx.access_token`, `None` without a provider
+or an HTTP request). Protocol headers (`content-type` / `accept`) are
+refused as on the passthrough side. A raising hook fails that field only.
 
 ## Observability (OpenTelemetry)
 

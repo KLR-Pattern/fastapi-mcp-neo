@@ -14,6 +14,7 @@ from typing import Any
 from graphql import (
     DocumentNode,
     GraphQLError,
+    GraphQLScalarType,
     GraphQLSchema,
     parse,
     print_schema,
@@ -25,7 +26,7 @@ from graphql.validation import specified_rules, validate
 from opentelemetry import trace
 
 from fastapi_mcp_neo.depth_guard import parse_guarded
-from fastapi_mcp_neo.invoker import InvocationContext, RouteInvoker
+from fastapi_mcp_neo.invoker import ExtraHeaders, InvocationContext, RouteInvoker
 from fastapi_mcp_neo.recursive_expand import (
     expand_recursive_chains,
     recursive_edges,
@@ -61,15 +62,23 @@ class RouterGraphQLHandler:
         max_depth: int | None = 10,
         validation_rules: Sequence[Any] | None = None,
         document_cache_size: int = 128,
+        extra_headers: ExtraHeaders | None = None,
+        custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
     ) -> None:
         if max_depth is not None and max_depth < 1:
             raise ValueError("max_depth must be >= 1, or None to disable")
         if document_cache_size < 0:
             raise ValueError("document_cache_size must be >= 0, or 0 to disable")
+        if extra_headers is not None and not callable(extra_headers):
+            raise TypeError("extra_headers must be a callable (HeaderContext) -> headers")
         self._invoker = RouteInvoker(
-            app, timeout=request_timeout, max_concurrency=max_concurrency
+            app,
+            timeout=request_timeout,
+            max_concurrency=max_concurrency,
+            custom_scalars=custom_scalars,
         )
         self._max_depth = max_depth
+        self._extra_headers = extra_headers
         self._validation_rules = tuple(validation_rules) if validation_rules else ()
         self._document_cache_size = document_cache_size
         # (query string) -> (document | None, validation errors, stamped) —
@@ -95,16 +104,19 @@ class RouterGraphQLHandler:
             self._passthrough_headers = tuple(
                 h.strip().lower() for h in passthrough_headers if h.strip()
             )
-        self._types = TypeBuilder()
+        self._types = TypeBuilder(custom_scalars=custom_scalars)
         routes, skips = RouterScanner(
             app,
             include_tags=include_tags,
             exclude_tags=exclude_tags,
             allow_mutation=allow_mutation,
             include_hidden=include_hidden,
+            passthrough_headers=self._passthrough_headers,
             exclude_deprecated=exclude_deprecated,
         ).scan(self._types)
-        self._builder = SchemaBuilder(routes, self._invoker, self._types)
+        self._builder = SchemaBuilder(
+            routes, self._invoker, self._types, extra_headers=extra_headers
+        )
         self._schema = self._builder.build()
         self._routes: list[RouteInfo] = routes
         self._skips: list[SkipRecord] = skips
@@ -151,6 +163,18 @@ class RouterGraphQLHandler:
     @property
     def invoker(self) -> RouteInvoker:
         return self._invoker
+
+    @property
+    def max_depth(self) -> int | None:
+        """Document selection-set nesting the depth guard accepts (``None``:
+        disabled). Tools mode derives each default selection's budget from
+        it, so generated documents always fit."""
+        return self._max_depth
+
+    @property
+    def extra_headers(self) -> ExtraHeaders | None:
+        """The server-side header hook (``None``: none). See ``HeaderContext``."""
+        return self._extra_headers
 
     @property
     def passthrough_headers(self) -> tuple[str, ...]:

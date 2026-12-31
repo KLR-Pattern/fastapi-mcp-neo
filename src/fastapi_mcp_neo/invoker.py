@@ -9,20 +9,22 @@ on first use and held open until ``aclose()``.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from datetime import time as dt_time
 from decimal import Decimal
 from enum import Enum
+from http.cookies import SimpleCookie
 from typing import Any
 from urllib.parse import quote
 from uuid import UUID
 
 from asgi_lifespan import LifespanManager
-from graphql import GraphQLError
+from graphql import GraphQLError, GraphQLScalarType
 from httpx import ASGITransport, AsyncClient, Response
 from opentelemetry import trace
 
@@ -97,16 +99,100 @@ def filter_passthrough_headers(
     return {k.lower(): v for k, v in headers.items() if k.lower() in allowed_lower}
 
 
+@dataclass(frozen=True)
+class HeaderContext:
+    """What the ``extra_headers`` hook sees for one route call.
+
+    ``inbound`` is EVERY inbound HTTP header (lowercase names) — not the
+    whitelisted subset: the hook is the trusted side of the boundary and may
+    read what it wants. ``passthrough`` is the subset that passed
+    ``passthrough_headers`` (what the caller may forward). ``access_token``
+    is the token fastmcp's auth provider verified for this request, when a
+    provider is configured and the request carried a valid one. Without an
+    HTTP request (in-memory clients, direct ``graphql()`` on the schema)
+    ``inbound`` and ``passthrough`` are empty and ``access_token`` is None.
+    """
+
+    route: RouteInfo
+    inbound: Mapping[str, str]
+    passthrough: Mapping[str, str]
+    access_token: Any = None
+
+
+#: ``(HeaderContext) -> headers`` (sync or async). The result is merged OVER
+#: the passthrough headers with names lowercased — the hook always wins.
+ExtraHeaders = Callable[[HeaderContext], Mapping[str, str] | Awaitable[Mapping[str, str]]]
+
+
+def _request_context() -> tuple[dict[str, str], Any]:
+    """(all inbound headers, verified access token) from fastmcp's request
+    context; ``({}, None)`` without fastmcp or without an HTTP request."""
+    try:
+        from fastmcp.server.dependencies import get_access_token, get_http_headers
+    except ImportError:  # pragma: no cover - fastmcp is an optional extra
+        return {}, None
+    return get_http_headers(include_all=True), get_access_token()
+
+
+async def resolve_extra_headers(
+    hook: ExtraHeaders, route: RouteInfo, passthrough: Mapping[str, str] | None
+) -> dict[str, str]:
+    """Run the ``extra_headers`` hook for one route call and merge.
+
+    Order: passthrough first, hook over it (``base < passthrough < hook`` is
+    finished in ``build_request``). The hook's output is NOT filtered through
+    the passthrough whitelist — by design: ``filter_passthrough_headers`` is
+    the untrusted side of the boundary, this is the trusted side, the
+    place for server-owned headers (provenance, tenant) and credentials the
+    server resolves (token exchange) — protocol headers (``content-type`` /
+    ``accept``) excepted, refused as on the passthrough side. A raising hook
+    fails THAT field only (a GraphQL field error with the route named),
+    never the whole document.
+    """
+    inbound, access_token = _request_context()
+    ctx = HeaderContext(
+        route=route,
+        inbound=inbound,
+        passthrough=dict(passthrough or {}),
+        access_token=access_token,
+    )
+    try:
+        result = hook(ctx)
+        if inspect.isawaitable(result):
+            result = await result
+    except Exception as exc:  # the hook is application code: name the route
+        raise GQLMCPRuntimeError(
+            f"extra_headers hook failed for {route.method} {route.path}: {exc}"
+        ) from exc
+    if not isinstance(result, Mapping):
+        raise GQLMCPRuntimeError(
+            f"extra_headers hook for {route.method} {route.path} returned "
+            f"{type(result).__name__}, expected a mapping of header names to values"
+        )
+    merged = {k.lower(): v for k, v in (passthrough or {}).items()}
+    # Protocol headers are refused here exactly as on the passthrough side:
+    # the invoker owns them, and a hook value would retype the JSON request.
+    merged.update(
+        {
+            str(k).lower(): str(v)
+            for k, v in result.items()
+            if str(k).lower() not in _PROTECTED_HEADERS
+        }
+    )
+    return merged
+
+
 def build_request(
     route: RouteInfo,
     kwargs: Mapping[str, Any],
     extra_headers: Mapping[str, str] | None = None,
+    custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
 ) -> RequestPlan:
     """Translate GraphQL resolver kwargs into an HTTP request plan."""
     path_values: dict[str, Any] = {}
     for param in route.path_params:
         value = kwargs.get(param.name, param.default)
-        rendered = _render_param(value)
+        rendered = _render_param(value, custom_scalars)
         if rendered is None:
             raise GraphQLError(
                 f"Missing required path parameter '{param.name}' "
@@ -144,7 +230,7 @@ def build_request(
 
     for param in route.query_params:
         value = kwargs.get(param.name, param.default)
-        rendered = _render_param(value)
+        rendered = _render_param(value, custom_scalars)
         if rendered is None:
             continue  # optional params are simply not sent
         if isinstance(rendered, list):
@@ -163,11 +249,36 @@ def build_request(
         # encode them. Query/path params are already stringified by
         # _render_param — the body (and anything under it, e.g. variables)
         # gets the same wire conversion here.
-        json_body = _json_safe(json_body)
+        json_body = _json_safe(json_body, custom_scalars)
 
     headers = dict(_BASE_HEADERS)
     if json_body is not None:
         headers["content-type"] = "application/json"
+    # Required Header()/Cookie() parameters — the caller's arguments become
+    # outbound headers (lowercase names: HTTP field names are case-insensitive
+    # and FastAPI reads them so) and cookies (one `cookie` header, serialized
+    # by http.cookies so values needing quotes get them). They sit BELOW the
+    # passthrough/hook layer in build order: a colliding passthrough name is
+    # a scan-time skip, and the extra_headers hook overriding one is the
+    # server's intent.
+    cookie_jar: dict[str, str] = {}
+    for param in route.header_params:
+        value = kwargs.get(param.name, param.default)
+        rendered = _render_param(value, custom_scalars)
+        if rendered is None:
+            if param.required:
+                raise GraphQLError(
+                    f"Missing required {'cookie' if param.cookie else 'header'} "
+                    f"parameter '{param.name}' for {route.method} {route.path}",
+                    extensions={"code": "BAD_REQUEST"},
+                )
+            continue
+        if param.cookie:
+            cookie_jar[param.name] = str(rendered)
+        else:
+            headers[param.name.lower()] = str(rendered)
+    if cookie_jar:
+        headers["cookie"] = SimpleCookie(cookie_jar).output(header="", sep="; ").strip()
     if extra_headers:
         headers.update(dict(extra_headers))
 
@@ -180,26 +291,47 @@ def build_request(
     )
 
 
-def _json_safe(value: Any) -> Any:
+#: Sentinel: no custom scalar is registered for this value's type.
+_NOT_WIRE = object()
+
+
+def _custom_wire(value: Any, scalars: Mapping[Any, GraphQLScalarType] | None) -> Any:
+    """The wire form of a custom-scalar value — what graphql-core's
+    ``parse_value`` produced on the way IN — via that scalar's ``serialize``
+    (exact type, then subclass). ``_NOT_WIRE`` when nothing is registered:
+    the value is left to the built-in conversions (or json.dumps)."""
+    if not scalars or value is None or isinstance(value, (str, int, float, bool)):
+        return _NOT_WIRE
+    scalar = scalars.get(type(value))
+    if scalar is None:
+        for base, candidate in scalars.items():
+            if isinstance(base, type) and isinstance(value, base):
+                scalar = candidate
+                break
+    return _NOT_WIRE if scalar is None else scalar.serialize(value)
+
+
+def _json_safe(value: Any, scalars: Mapping[Any, GraphQLScalarType] | None = None) -> Any:
     """Convert typed scalar objects to their JSON wire forms, recursively.
 
     FastAPI/pydantic re-parses these strings on the receiving side, so the
-    round trip is lossless for the app.
-    """
+    round trip is lossless for the app. Application scalars registered via
+    ``custom_scalars`` take the same trip through their ``serialize``."""
     if isinstance(value, dict):
-        return {k: _json_safe(v) for k, v in value.items()}
+        return {k: _json_safe(v, scalars) for k, v in value.items()}
     if isinstance(value, list):
-        return [_json_safe(v) for v in value]
+        return [_json_safe(v, scalars) for v in value]
     if isinstance(value, Decimal):
         return str(value)
     if isinstance(value, UUID):
         return str(value)
     if isinstance(value, datetime | date | dt_time):
         return value.isoformat()
-    return value
+    wire = _custom_wire(value, scalars)
+    return value if wire is _NOT_WIRE else _json_safe(wire, scalars)
 
 
-def _render_param(value: Any) -> Any:
+def _render_param(value: Any, scalars: Mapping[Any, GraphQLScalarType] | None = None) -> Any:
     if value is None:
         return None
     if isinstance(value, Enum):
@@ -211,11 +343,12 @@ def _render_param(value: Any) -> Any:
         # Mixed lists drop their None items rather than stringifying them
         # ("None" as a query value is never what the caller meant); an
         # all-None list means "not provided" and is not sent at all.
-        rendered = [r for r in (_render_param(v) for v in value) if r is not None]
+        rendered = [r for r in (_render_param(v, scalars) for v in value) if r is not None]
         return rendered or None
     if isinstance(value, bool):
         return "true" if value else "false"
-    return value
+    wire = _custom_wire(value, scalars)
+    return value if wire is _NOT_WIRE else wire
 
 
 class RouteInvoker:
@@ -228,10 +361,14 @@ class RouteInvoker:
         timeout: float | None = 30.0,
         manage_lifespan: bool = True,
         max_concurrency: int | None = 16,
+        custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
     ) -> None:
         self._app = app
         self._timeout = timeout
         self._manage_lifespan = manage_lifespan
+        # Application scalars (the same registry the TypeBuilder got): their
+        # parse_value objects go back to the wire through serialize.
+        self._custom_scalars = dict(custom_scalars or {})
         if max_concurrency is not None and max_concurrency < 1:
             raise ValueError("max_concurrency must be >= 1, or None to disable")
         self._max_concurrency = max_concurrency
@@ -329,6 +466,7 @@ class RouteInvoker:
             route,
             kwargs,
             {str(k): str(v) for k, v in extra_headers.items()} if extra_headers else None,
+            custom_scalars=self._custom_scalars,
         )
         _inject_trace_context(plan.headers)
         # Sibling GraphQL fields resolve concurrently, so one wide query is a

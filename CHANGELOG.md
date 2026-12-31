@@ -29,6 +29,99 @@
   FastAPI's security dependency remains the authorization authority.
   `ReadinessReport.protected` counts the routes that will be challenged.
   Default `False`: existing behaviour, SDL and tool names are unchanged.
+- **`FastAPIMCP(..., name_from=...)` — tools-mode tool names from the
+  OpenAPI operationId (#12, first half).** `"function"` (default, today's
+  behaviour), `"operation_id"` (the route's `operation_id` when it declares
+  one, function name otherwise — FastAPI stores it only for
+  `operation_id=` / `generate_unique_id_function`, so absent is the common
+  case and no warning is raised), or a callable `(RouteInfo) -> str`. The
+  strategy feeds the first rung of the existing collision ladder; domain
+  prefix, method + path and numeric suffix still resolve collisions, and
+  the selective-auth gate keys protected routes by the same final names.
+  `RouteInfo.operation_id` exposes the value. An unknown `name_from` fails
+  at construction. fastapi_mcp migration: `"operation_id"` reproduces its
+  `list_notes_notes_get`-style tool names.
+- **`FastAPIMCP(..., extra_headers=hook)` — server-side header hook (#13).**
+  `(HeaderContext) -> headers` (sync or async), run once PER ROUTE CALL
+  inside the resolver (concurrent sibling fields never share a result) and
+  merged OVER the passthrough headers — the hook wins. Its output is not
+  filtered through `passthrough_headers` by design: `filter_passthrough_headers`
+  is the untrusted side of the boundary, this is the trusted side, the place
+  for server-owned headers (provenance, tenant) and credentials the server
+  resolves (token exchange for fastmcp's verified `ctx.access_token`).
+  `HeaderContext` carries the route, EVERY inbound header (lowercase names),
+  the passthrough subset and the access token (`{}` / `None` without an HTTP
+  request). Protocol headers (`content-type` / `accept`) are refused as on
+  the passthrough side; a raising hook fails that field only. All modes.
+  `HeaderContext` / `ExtraHeaders` are exported.
+- **Required `Header()` / `Cookie()` parameters are bridged as arguments
+  (#15, second half).** Such routes used to skip outright ("cannot be a
+  GraphQL argument"); now the caller supplies them — idempotency keys, API
+  keys, session cookies — as typed, required GraphQL/tool arguments. Wire
+  names follow FastAPI's own rules (`x_api_key` → `x-api-key`,
+  `Header(alias=…)` as given, `convert_underscores=False` preserved) and are
+  emitted lowercase; cookies are joined into one `cookie` header (serialized
+  with `http.cookies`, so values that need quoting get it). Optional
+  header/cookie parameters stay as before (not sent; the route keeps its
+  default or the forwarded value). Three cases still skip, each with its fix
+  in the reason: a header the invoker owns (`content-type` / `accept` /
+  `cookie` as `Header()`), a repeated header (`list[str]` — the bridge sends
+  one value per header), and a wire name colliding with `passthrough_headers`
+  (two sources for one header: drop it from the whitelist or make the
+  parameter optional). `RouterScanner(passthrough_headers=…)` carries the
+  deployment's whitelist so `readiness()` reflects it; same default as the
+  handler. The passthrough/hook layer still wins over a same-named argument.
+  Multipart/file inputs remain unbridged (separate issue).
+- **`FastAPIMCP(..., custom_scalars=…)` and native mapping for pydantic's
+  URL / email / constrained-datetime wrappers (#21).** `HttpUrl`,
+  `AnyHttpUrl`, `AnyUrl`, `FileUrl` and `EmailStr` map to `String`;
+  `AwareDatetime`, `NaiveDatetime`, `PastDatetime`, `FutureDatetime` map to
+  `DateTime` — they ride JSON as strings / ISO datetimes, so they no longer
+  degrade to the JSON scalar ("HttpUrl has no GraphQL mapping") and
+  FastAPI still validates them on the way in. The lookup now also resolves
+  by base class, so a mapped family (pydantic's URLs under `AnyUrl`) or an
+  application hierarchy needs one entry. `custom_scalars={type:
+  GraphQLScalarType}` registers application scalars ahead of the built-ins
+  (exact, then subclass; structure — Optional/list/union — stays the
+  bridge's), consulted by the scanner (so `readiness()` reflects it), the
+  schema builder and the invoker: a scalar's `parse_value` object goes back
+  to the wire through its `serialize` for body, query, path and header
+  arguments. The `Literal` parts of #21 already worked on 0.19.
+- **Integration knobs for serving inside an existing service (#19).**
+  `run()` / `mount_to()` take `json_response=True` (plain `application/json`
+  answers to POSTs instead of SSE; GET streams and DELETE unaffected).
+  `mount_to(..., route_mode="route")` registers one exact `GET`/`POST`/
+  `DELETE` route at `path` whose endpoint is the MCP sub-app instead of a
+  prefix `Mount`: the sub-app's own middleware stack (CORS, body limit,
+  auth, the selective gate) still wraps every request, host routes keep
+  precedence, and anything else under the prefix falls through to the host's
+  handlers — services that own their 404 shape or an exact `/mcp` route can
+  now integrate without a catch-all. `mount_to` returns the mounted sub-app.
+  `compose_lifespan=False` leaves the host's lifespan untouched;
+  `async with mcp.lifespan():` runs the mounted sub-app's lifespan yourself
+  (composition is now idempotent per sub-app, so a repeated compose cannot
+  start it twice). `fastmcp_kwargs={...}` forwards constructor flags to
+  `fastmcp.FastMCP`; `fastmcp_factory=(**kw) -> FastMCP` builds the server
+  yourself (refused with `selective_auth`, whose gate lives on the bridge's
+  own subclass). `FastAPIMCP.http_app()` is public.
+
+### Fixed
+
+- **Tools mode's default `fields` selection no longer drops deep or
+  recursive fields silently (#18).** The default selection used to stop at a
+  hard-coded depth of 3 and simply omit object fields beyond it: a 4-level
+  model came back as `{id, l2: {name}}` with `l3.l4.v` gone and no error, and
+  a recursive model lost its recursive field entirely (`{id}` for a tree).
+  Now each tool's default-selection budget is derived from `max_depth` and
+  the tool's domain depth (so the generated document always fits the depth
+  guard; `max_selection_depth` sets it explicitly), a NON-recursive type the
+  budget would cut is refused — a tool error naming `fields`,
+  `max_selection_depth` and `max_depth`, with `fields` advertised as
+  required — instead of returned partial, and a recursive type expands one
+  level of scalar subfields (`children { id }`) so the route returns the
+  whole subtree. The input/output schema walks use the same budget and
+  describe a capped object as such instead of as an unconstrained `object`.
+  `Handler.max_depth` is now a public property.
 
 ## 0.19.0 (2026-10-25)
 

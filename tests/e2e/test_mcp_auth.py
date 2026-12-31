@@ -300,3 +300,30 @@ def _ok(response) -> bool:
     if result.get("isError"):
         return False
     return json.loads(result["content"][0]["text"]).get("success", True) is True
+
+
+class TestSelectiveAuthWithOperationIdNames:
+    """The protected set is keyed by the names clients actually call: with
+    ``name_from="operation_id"`` the challenge answers to the operationId
+    name, and the function-name spelling is simply an unknown tool."""
+
+    async def test_gate_follows_the_configured_names(self):
+        host = FastAPI()
+        FastAPIMCP(
+            mixed_auth_app(),
+            mode="tools",
+            name="by-id",
+            auth=InMemoryOAuthProvider(base_url="http://localhost:9"),
+            selective_auth=True,
+            name_from=lambda route: f"{route.field_name}_v2",
+        ).mount_to(host, "/mcp")
+        async with http_client(host, base_url="http://localhost:9") as c:
+            sid = await open_session(c, "/mcp/")
+            listing = await streamable_post(c, "/mcp/", jsonrpc("tools/list"), session_id=sid)
+            names = {t["name"] for t in rpc_messages(listing)[0]["result"]["tools"]}
+            assert names == {"list_users_v2", "whoami_v2"}
+
+            whoami = jsonrpc("tools/call", {"name": "whoami_v2", "arguments": {}})
+            assert (await streamable_post(c, "/mcp/", whoami, session_id=sid)).status_code == 401
+            public = jsonrpc("tools/call", {"name": "list_users_v2", "arguments": {}})
+            assert (await streamable_post(c, "/mcp/", public, session_id=sid)).status_code == 200

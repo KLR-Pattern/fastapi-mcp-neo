@@ -4,7 +4,12 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 
 from fastapi_mcp_neo.handler import GQLMCPConfigError, RouterGraphQLHandler
-from fastapi_mcp_neo.invoker import RouteInvoker, filter_passthrough_headers
+from fastapi_mcp_neo.invoker import (
+    ExtraHeaders,
+    HeaderContext,
+    RouteInvoker,
+    filter_passthrough_headers,
+)
 from fastapi_mcp_neo.markers import mcp_mutation, mcp_query
 from fastapi_mcp_neo.mcp.errors import GQLMCPErrors
 from fastapi_mcp_neo.mcp.server import FastAPIMCP
@@ -38,5 +43,7 @@ __all__ = [
     "RouterScanner",
     "SkipRecord",
     "filter_passthrough_headers",
+    "HeaderContext",
+    "ExtraHeaders",
     "__version__",
 ]
