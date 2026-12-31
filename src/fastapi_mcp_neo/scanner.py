@@ -11,7 +11,7 @@ from __future__ import annotations
 import fnmatch
 import inspect
 import logging
-from collections.abc import Collection, Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, TypeVar, get_origin
@@ -24,6 +24,7 @@ from fastapi.responses import Response
 from fastapi.routing import APIRoute
 from fastapi.security.base import SecurityBase
 from fastapi.utils import DefaultPlaceholder  # type: ignore[attr-defined]
+from graphql import GraphQLScalarType
 from pydantic import BaseModel
 from pydantic.fields import FieldInfo
 
@@ -733,8 +734,10 @@ class RouterScanner:
         include_hidden: bool = False,
         exclude_deprecated: bool = False,
         passthrough_headers: Sequence[str] | None = None,
+        custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
     ) -> None:
         self._app = app
+        self._custom_scalars = custom_scalars
         self._include_tags = include_tags
         self._exclude_tags = exclude_tags
         self._allow_mutation = allow_mutation
@@ -754,7 +757,7 @@ class RouterScanner:
         self, types: TypeBuilder | None = None
     ) -> tuple[list[RouteInfo], list[SkipRecord]]:
         """Scan the app; ``types`` (shared TypeBuilder) trials response models."""
-        types = types or TypeBuilder()
+        types = types or TypeBuilder(custom_scalars=self._custom_scalars)
         routes: list[RouteInfo] = []
         skips: list[SkipRecord] = []
 
@@ -852,7 +855,7 @@ class RouterScanner:
         the startup notices come from, runnable on its own (CI gate, pre-
         deploy checklist). Pass the same filters your deployment uses so
         the report reflects what IT would expose."""
-        types = TypeBuilder()
+        types = TypeBuilder(custom_scalars=self._custom_scalars)
         routes, skips = self.scan(types)
         return build_readiness_report(routes, skips, types)
 

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import FastAPI
+from graphql import GraphQLScalarType
 
 from fastapi_mcp_neo.domains import DomainRegistry
 from fastapi_mcp_neo.handler import GQLMCPConfigError, RouterGraphQLHandler
@@ -218,6 +219,7 @@ class FastAPIMCP:
         name_from: NameFrom = "function",
         max_selection_depth: int | None = None,
         extra_headers: ExtraHeaders | None = None,
+        custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
     ) -> None:
         if max_selection_depth is not None and max_selection_depth < 1:
             raise GQLMCPConfigError(
@@ -252,6 +254,7 @@ class FastAPIMCP:
             max_depth=max_depth,
             document_cache_size=document_cache_size,
             extra_headers=extra_headers,
+            custom_scalars=custom_scalars,
         )
         self._resolved_mode = self._resolve_mode(mode)
         route_count = len(self._handler.routes)

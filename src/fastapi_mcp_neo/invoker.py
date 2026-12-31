@@ -24,7 +24,7 @@ from urllib.parse import quote
 from uuid import UUID
 
 from asgi_lifespan import LifespanManager
-from graphql import GraphQLError
+from graphql import GraphQLError, GraphQLScalarType
 from httpx import ASGITransport, AsyncClient, Response
 from opentelemetry import trace
 
@@ -186,12 +186,13 @@ def build_request(
     route: RouteInfo,
     kwargs: Mapping[str, Any],
     extra_headers: Mapping[str, str] | None = None,
+    custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
 ) -> RequestPlan:
     """Translate GraphQL resolver kwargs into an HTTP request plan."""
     path_values: dict[str, Any] = {}
     for param in route.path_params:
         value = kwargs.get(param.name, param.default)
-        rendered = _render_param(value)
+        rendered = _render_param(value, custom_scalars)
         if rendered is None:
             raise GraphQLError(
                 f"Missing required path parameter '{param.name}' "
@@ -229,7 +230,7 @@ def build_request(
 
     for param in route.query_params:
         value = kwargs.get(param.name, param.default)
-        rendered = _render_param(value)
+        rendered = _render_param(value, custom_scalars)
         if rendered is None:
             continue  # optional params are simply not sent
         if isinstance(rendered, list):
@@ -248,7 +249,7 @@ def build_request(
         # encode them. Query/path params are already stringified by
         # _render_param — the body (and anything under it, e.g. variables)
         # gets the same wire conversion here.
-        json_body = _json_safe(json_body)
+        json_body = _json_safe(json_body, custom_scalars)
 
     headers = dict(_BASE_HEADERS)
     if json_body is not None:
@@ -263,7 +264,7 @@ def build_request(
     cookie_jar: dict[str, str] = {}
     for param in route.header_params:
         value = kwargs.get(param.name, param.default)
-        rendered = _render_param(value)
+        rendered = _render_param(value, custom_scalars)
         if rendered is None:
             if param.required:
                 raise GraphQLError(
@@ -290,26 +291,47 @@ def build_request(
     )
 
 
-def _json_safe(value: Any) -> Any:
+#: Sentinel: no custom scalar is registered for this value's type.
+_NOT_WIRE = object()
+
+
+def _custom_wire(value: Any, scalars: Mapping[Any, GraphQLScalarType] | None) -> Any:
+    """The wire form of a custom-scalar value — what graphql-core's
+    ``parse_value`` produced on the way IN — via that scalar's ``serialize``
+    (exact type, then subclass). ``_NOT_WIRE`` when nothing is registered:
+    the value is left to the built-in conversions (or json.dumps)."""
+    if not scalars or value is None or isinstance(value, (str, int, float, bool)):
+        return _NOT_WIRE
+    scalar = scalars.get(type(value))
+    if scalar is None:
+        for base, candidate in scalars.items():
+            if isinstance(base, type) and isinstance(value, base):
+                scalar = candidate
+                break
+    return _NOT_WIRE if scalar is None else scalar.serialize(value)
+
+
+def _json_safe(value: Any, scalars: Mapping[Any, GraphQLScalarType] | None = None) -> Any:
     """Convert typed scalar objects to their JSON wire forms, recursively.
 
     FastAPI/pydantic re-parses these strings on the receiving side, so the
-    round trip is lossless for the app.
-    """
+    round trip is lossless for the app. Application scalars registered via
+    ``custom_scalars`` take the same trip through their ``serialize``."""
     if isinstance(value, dict):
-        return {k: _json_safe(v) for k, v in value.items()}
+        return {k: _json_safe(v, scalars) for k, v in value.items()}
     if isinstance(value, list):
-        return [_json_safe(v) for v in value]
+        return [_json_safe(v, scalars) for v in value]
     if isinstance(value, Decimal):
         return str(value)
     if isinstance(value, UUID):
         return str(value)
     if isinstance(value, datetime | date | dt_time):
         return value.isoformat()
-    return value
+    wire = _custom_wire(value, scalars)
+    return value if wire is _NOT_WIRE else _json_safe(wire, scalars)
 
 
-def _render_param(value: Any) -> Any:
+def _render_param(value: Any, scalars: Mapping[Any, GraphQLScalarType] | None = None) -> Any:
     if value is None:
         return None
     if isinstance(value, Enum):
@@ -321,11 +343,12 @@ def _render_param(value: Any) -> Any:
         # Mixed lists drop their None items rather than stringifying them
         # ("None" as a query value is never what the caller meant); an
         # all-None list means "not provided" and is not sent at all.
-        rendered = [r for r in (_render_param(v) for v in value) if r is not None]
+        rendered = [r for r in (_render_param(v, scalars) for v in value) if r is not None]
         return rendered or None
     if isinstance(value, bool):
         return "true" if value else "false"
-    return value
+    wire = _custom_wire(value, scalars)
+    return value if wire is _NOT_WIRE else wire
 
 
 class RouteInvoker:
@@ -338,10 +361,14 @@ class RouteInvoker:
         timeout: float | None = 30.0,
         manage_lifespan: bool = True,
         max_concurrency: int | None = 16,
+        custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
     ) -> None:
         self._app = app
         self._timeout = timeout
         self._manage_lifespan = manage_lifespan
+        # Application scalars (the same registry the TypeBuilder got): their
+        # parse_value objects go back to the wire through serialize.
+        self._custom_scalars = dict(custom_scalars or {})
         if max_concurrency is not None and max_concurrency < 1:
             raise ValueError("max_concurrency must be >= 1, or None to disable")
         self._max_concurrency = max_concurrency
@@ -439,6 +466,7 @@ class RouteInvoker:
             route,
             kwargs,
             {str(k): str(v) for k, v in extra_headers.items()} if extra_headers else None,
+            custom_scalars=self._custom_scalars,
         )
         _inject_trace_context(plan.headers)
         # Sibling GraphQL fields resolve concurrently, so one wide query is a

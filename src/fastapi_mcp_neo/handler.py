@@ -14,6 +14,7 @@ from typing import Any
 from graphql import (
     DocumentNode,
     GraphQLError,
+    GraphQLScalarType,
     GraphQLSchema,
     parse,
     print_schema,
@@ -62,6 +63,7 @@ class RouterGraphQLHandler:
         validation_rules: Sequence[Any] | None = None,
         document_cache_size: int = 128,
         extra_headers: ExtraHeaders | None = None,
+        custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
     ) -> None:
         if max_depth is not None and max_depth < 1:
             raise ValueError("max_depth must be >= 1, or None to disable")
@@ -70,7 +72,10 @@ class RouterGraphQLHandler:
         if extra_headers is not None and not callable(extra_headers):
             raise TypeError("extra_headers must be a callable (HeaderContext) -> headers")
         self._invoker = RouteInvoker(
-            app, timeout=request_timeout, max_concurrency=max_concurrency
+            app,
+            timeout=request_timeout,
+            max_concurrency=max_concurrency,
+            custom_scalars=custom_scalars,
         )
         self._max_depth = max_depth
         self._extra_headers = extra_headers
@@ -99,7 +104,7 @@ class RouterGraphQLHandler:
             self._passthrough_headers = tuple(
                 h.strip().lower() for h in passthrough_headers if h.strip()
             )
-        self._types = TypeBuilder()
+        self._types = TypeBuilder(custom_scalars=custom_scalars)
         routes, skips = RouterScanner(
             app,
             include_tags=include_tags,

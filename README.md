@@ -277,7 +277,8 @@ aliases (`serialization_alias` first, then `alias`).
 | no return annotation, no `response_model` | same, plus the field description and a startup notice tell you to add one |
 | `response_model_exclude_unset` / `_exclude_defaults` / `_include` / `_exclude` / `by_alias=False` | filtering runs after validation, so per-field promises cannot hold; the notice names the kwarg |
 | returns a union (`Item \| Error`) | the union bridges as `JSON`; nested inside a model, only that field degrades |
-| a model field no GraphQL type can express (`metadata: SomeCustomClass`) | only that field bridges as `JSON` — the model keeps its structured fields; `readiness().degraded_fields` names it |
+| a model field no GraphQL type can express (`metadata: SomeCustomClass`) | only that field bridges as `JSON` — the model keeps its structured fields; `readiness().degraded_fields` names it. Or register a scalar for it: `FastAPIMCP(app, custom_scalars={Money: money_scalar})` maps the type (exact, then by subclass) ahead of the built-ins, both ways — `parse_value` on the way in, `serialize` back to the wire and out |
+| pydantic `HttpUrl` / `AnyHttpUrl` / `AnyUrl` / `FileUrl`, `EmailStr`, `AwareDatetime` / `PastDatetime` / `FutureDatetime` | `String` / `String` / `DateTime` — they ride JSON as strings and ISO datetimes, so nothing degrades; FastAPI still validates them on the way in |
 | takes a union parameter (`value: A \| B`) | the argument bridges as `JSON`; FastAPI validates whichever member arrives (a 422 surfaces as a field error) |
 | an **unbound TypeVar** at a route boundary (`def get() -> BareT`) | the route degrades to `JSON` with parameterize guidance in the SDL note and the report — still callable and audited |
 | an unannotated body parameter (`payload = Body(...)`) | bridges as a required `JSON` argument |

@@ -33,7 +33,7 @@ import logging
 import re
 import sys
 import types
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import MISSING, dataclass, is_dataclass
 from dataclasses import fields as dataclass_fields
 from enum import Enum
@@ -106,7 +106,8 @@ class UnsupportedFieldTypeError(TypeError):
         self.field_reason = field_reason
         super().__init__(
             f"Cannot map {annotation!r} to a GraphQL type ({context}). "
-            f"Supported: scalars (int/str/bool/float/datetime/date/time/UUID/Decimal), "
+            f"Supported: scalars (int/str/bool/float/datetime/date/time/UUID/Decimal, "
+            "URLs/emails and constrained datetimes), "
             f"Enum, Literal, Optional/list/set combinations, nested BaseModel, and "
             f"dict/Any (pass-through as the JSON scalar)."
         )
@@ -609,7 +610,13 @@ class TypeBuilder:
     the type object is registered *before* its fields thunk runs.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, custom_scalars: Mapping[Any, GraphQLScalarType] | None = None) -> None:
+        # Application-registered scalars, consulted before the built-in map
+        # (exact annotation first, then by subclass) so a type the bridge
+        # would degrade to JSON can keep its typing without forking this
+        # module. Structure (Optional/collections/unions) is still handled
+        # first: a custom scalar never changes a field's shape.
+        self._custom_scalars: dict[Any, GraphQLScalarType] = dict(custom_scalars or {})
         # (model.field, reason) for every field bridged as raw JSON — union
         # members and unmappable types alike; the scanner reports these at
         # startup so model owners know field selection was lost and the way
@@ -654,6 +661,28 @@ class TypeBuilder:
         (transactional builds) — only when THIS class still owns the name."""
         if self._name_owner.get(name) is cls:
             del self._name_owner[name]
+
+    def _scalar_lookup(self, annotation: Any) -> GraphQLScalarType | None:
+        """The built-in/custom scalar for a leaf annotation, or None.
+
+        Exact match first (custom wins over built-in); then, for classes, the
+        nearest mapped BASE class — so pydantic's URL family (``HttpUrl``,
+        ``AnyHttpUrl``, ``FileUrl``, …) all inherit ``AnyUrl``'s mapping, and
+        an application can register a base class once for its own hierarchy.
+        """
+
+        if annotation in self._custom_scalars:
+            return self._custom_scalars[annotation]
+
+        if annotation in SCALAR_MAP:
+            return SCALAR_MAP[annotation]
+
+        if isinstance(annotation, type):
+            for registry in (self._custom_scalars, SCALAR_MAP):
+                for base, scalar in registry.items():
+                    if isinstance(base, type) and issubclass(annotation, base):
+                        return scalar
+        return None
 
     def _record_degraded(self, path: str, reason: str) -> None:
         """One report entry per (field, reason) — the same model field can
@@ -718,8 +747,9 @@ class TypeBuilder:
             if is_dataclass(annotation):
                 return self._dataclass_output_type(annotation, context)
 
-        if annotation in SCALAR_MAP:
-            return SCALAR_MAP[annotation]
+        scalar = self._scalar_lookup(annotation)
+        if scalar is not None:
+            return scalar
 
         json_scalar = json_passthrough(annotation)
         if json_scalar is not None:
@@ -938,8 +968,9 @@ class TypeBuilder:
             if is_dataclass(annotation):
                 return self._dataclass_input_type(annotation, context)
 
-        if annotation in SCALAR_MAP:
-            return SCALAR_MAP[annotation]
+        scalar = self._scalar_lookup(annotation)
+        if scalar is not None:
+            return scalar
 
         json_scalar = json_passthrough(annotation)
         if json_scalar is not None:

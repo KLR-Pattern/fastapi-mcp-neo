@@ -72,6 +72,21 @@
   deployment's whitelist so `readiness()` reflects it; same default as the
   handler. The passthrough/hook layer still wins over a same-named argument.
   Multipart/file inputs remain unbridged (separate issue).
+- **`FastAPIMCP(..., custom_scalars=…)` and native mapping for pydantic's
+  URL / email / constrained-datetime wrappers (#21).** `HttpUrl`,
+  `AnyHttpUrl`, `AnyUrl`, `FileUrl` and `EmailStr` map to `String`;
+  `AwareDatetime`, `NaiveDatetime`, `PastDatetime`, `FutureDatetime` map to
+  `DateTime` — they ride JSON as strings / ISO datetimes, so they no longer
+  degrade to the JSON scalar ("HttpUrl has no GraphQL mapping") and
+  FastAPI still validates them on the way in. The lookup now also resolves
+  by base class, so a mapped family (pydantic's URLs under `AnyUrl`) or an
+  application hierarchy needs one entry. `custom_scalars={type:
+  GraphQLScalarType}` registers application scalars ahead of the built-ins
+  (exact, then subclass; structure — Optional/list/union — stays the
+  bridge's), consulted by the scanner (so `readiness()` reflects it), the
+  schema builder and the invoker: a scalar's `parse_value` object goes back
+  to the wire through its `serialize` for body, query, path and header
+  arguments. The `Literal` parts of #21 already worked on 0.19.
 
 ### Fixed
 
