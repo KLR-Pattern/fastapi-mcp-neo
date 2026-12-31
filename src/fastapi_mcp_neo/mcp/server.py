@@ -15,6 +15,7 @@ from fastapi_mcp_neo.handler import GQLMCPConfigError, RouterGraphQLHandler
 from fastapi_mcp_neo.mcp.tools import register_graphql_tools
 from fastapi_mcp_neo.mcp.transport import BridgeFastMCP
 from fastapi_mcp_neo.response_codec import ResponseCodec
+from fastapi_mcp_neo.tool_response import ToolResponseAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -272,14 +273,11 @@ class FastAPIMCP:
             500-char behavior is unchanged for ASCII bodies. Server 500
             text/plain tracebacks are sanitized to the generic line before
             truncation and never reach the agent.
-        max_response_bytes: Hard cap on a route response body, in bytes
-            (default ``None``: unlimited). Enforced while reading the body —
-            a declared ``content-length`` over the cap fails before reading
-            anything, and a streamed body fails as soon as it crosses the
-            cap, so the full oversized payload is never buffered or returned.
-            The field error carries ``code=RESPONSE_TOO_LARGE`` and
-            ``limit`` (no partial content). Applies to every route response
-            (JSON, codec-decoded, and error bodies alike).
+        max_response_bytes: Cap on raw ASGI response bytes (before the
+            in-process transport buffers them) and on the decoded body
+            (default ``None``). Exceeding it fails with
+            ``RESPONSE_TOO_LARGE``; no partial content is returned. It does
+            not limit what the app itself allocates or the final MCP envelope.
         errors_as_tool_error: ``graphql`` / ``progressive`` modes — when
             True, any GraphQL error (validation or field-level) is raised as
             fastmcp's ``ToolError`` so the MCP call returns
@@ -328,6 +326,13 @@ class FastAPIMCP:
             for listed routes. Cannot override exposure hooks or bridge
             capability checks. Folder descriptions appear in the SDL.
             Cannot be combined with ``include_tags`` or ``exclude_tags``.
+        tool_response_adapters: Tools-only mapping of ``(METHOD, route.path)``
+            to ``ToolResponseAdapter``. Holds one fully read 2xx response for
+            an application callback before GraphQL output decoding. Requires
+            ``max_response_bytes``; configured routes do not offer ``fields``.
+        structured_tool_errors: Tools-only opt-in for returning route errors
+            with MCP ``isError`` and ``structuredContent.code`` (and
+            ``http_status`` when available), after ``error_mapper``.
     """
 
     def __init__(
@@ -366,8 +371,30 @@ class FastAPIMCP:
         openapi_extra_filter: Callable[[Mapping[str, Any]], bool] | None = None,
         route_policy: RoutePolicyFn | None = None,
         structure: Sequence[StructureFolder] | None = None,
+        tool_response_adapters: Mapping[tuple[str, str], ToolResponseAdapter] | None = None,
+        structured_tool_errors: bool = False,
     ) -> None:
         self._resolved_mode = self._resolve_mode(mode)
+        self._tool_response_adapters = dict(tool_response_adapters or {})
+        self._structured_tool_errors = structured_tool_errors
+        if self._resolved_mode != "tools" and (
+            self._tool_response_adapters or structured_tool_errors
+        ):
+            raise GQLMCPConfigError(
+                "tool_response_adapters and structured_tool_errors require mode='tools'"
+            )
+        if self._tool_response_adapters and max_response_bytes is None:
+            raise GQLMCPConfigError("tool_response_adapters require max_response_bytes")
+        for address, adapter in self._tool_response_adapters.items():
+            if not isinstance(adapter, ToolResponseAdapter) or not callable(adapter.adapt):
+                raise GQLMCPConfigError(f"tool response adapter for {address!r} must be callable")
+            schema = adapter.output_schema
+            if schema is not None and (
+                not isinstance(schema, dict) or schema.get("type") != "object"
+            ):
+                raise GQLMCPConfigError(
+                    f"tool response output_schema for {address!r} must be an object schema"
+                )
         if structure is not None and self._resolved_mode == "tools":
             raise GQLMCPConfigError("structure is only supported in graphql and progressive modes")
         if max_selection_depth is not None and max_selection_depth < 1:
@@ -432,6 +459,7 @@ class FastAPIMCP:
             openapi_extra_filter=openapi_extra_filter,
             route_policy=route_policy,
             structure=structure,
+            _native_tool_routes=frozenset(self._tool_response_adapters),
         )
         route_count = len(self._handler.routes)
         if (
@@ -501,7 +529,12 @@ class FastAPIMCP:
         from fastmcp import FastMCP
 
         if self._resolved_mode == "tools" and instructions is None:
-            instructions = _TOOLS_DEFAULT_INSTRUCTIONS
+            instructions = (
+                "Each tool wraps one app route. Where the tool advertises a `fields` argument, "
+                "pass a GraphQL selection set to receive only the fields you need. "
+                "Other tools return native MCP results."
+                if self._tool_response_adapters else _TOOLS_DEFAULT_INSTRUCTIONS
+            )
         # Ours win over fastmcp_kwargs for the three dedicated parameters.
         kwargs: dict[str, Any] = {
             **self._fastmcp_kwargs,
@@ -543,6 +576,8 @@ class FastAPIMCP:
                 plan=plan,
                 max_selection_depth=self._max_selection_depth,
                 result_envelope=self._result_envelope,
+                response_adapters=self._tool_response_adapters,
+                structured_errors=self._structured_tool_errors,
             )
         elif self._resolved_mode == "progressive":
             from fastapi_mcp_neo.mcp.progressive_tools import register_progressive_tools

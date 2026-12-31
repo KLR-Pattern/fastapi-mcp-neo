@@ -24,7 +24,8 @@ import keyword
 import logging
 import re
 import textwrap
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, Literal
 
 from graphql import (
@@ -42,8 +43,12 @@ from graphql import (
 from fastapi_mcp_neo.handler import GQLMCPConfigError, RouterGraphQLHandler
 from fastapi_mcp_neo.mcp.errors import render_graphql_error as _render_error
 from fastapi_mcp_neo.mcp.tools import DESTRUCTIVE, READ_ONLY, per_call_passthrough_headers
+from fastapi_mcp_neo.tool_response import ToolResponseAdapter
 
 if TYPE_CHECKING:
+    from fastmcp.tools import ToolResult
+    from httpx import Response
+
     from fastapi_mcp_neo.scanner import RouteInfo
 
 logger = logging.getLogger(__name__)
@@ -258,6 +263,17 @@ def _input_json_schema(
     return {}  # pragma: no cover - unions degrade to JSON before this point
 
 
+def _structured_tool_error(
+    message: str, *, code: str, http_status: int | None = None
+) -> ToolResult:
+    from fastmcp.tools import ToolResult
+
+    content: dict[str, Any] = {"code": code}
+    if http_status is not None:
+        content["http_status"] = http_status
+    return ToolResult(content=message, structured_content=content, is_error=True)
+
+
 def _register_field_tool(
     mcp: Any,
     handler: RouterGraphQLHandler,
@@ -270,8 +286,10 @@ def _register_field_tool(
     max_depth: int,
     tool_name: str | None = None,
     result_envelope: ResultEnvelope = "data",
+    response_adapter: ToolResponseAdapter | None = None,
+    structured_errors: bool = False,
 ) -> None:
-    from fastmcp.tools import FunctionTool
+    from fastmcp.tools import FunctionTool, ToolResult
 
     arg_names = list(field.args)
 
@@ -306,9 +324,10 @@ def _register_field_tool(
             and field.args[a].default_value is Undefined
         ]
         if missing:
-            raise ToolError(
-                f"missing required argument(s): {', '.join(missing)}"
-            )
+            message = f"missing required argument(s): {', '.join(missing)}"
+            if structured_errors:
+                return _structured_tool_error(message, code="INVALID_ARGUMENTS")
+            raise ToolError(message)
         decls = ", ".join(f"${a}: {_sdl_type(field.args[a].type)}" for a in variables)
         args = ", ".join(f"{a}: ${a}" for a in variables)
         selection = (fields or "").strip()
@@ -336,14 +355,38 @@ def _register_field_tool(
         # caller's whitelisted headers ride this exact invocation (review
         # #2 — tools mode used to drop them, 401-ing every protected route).
         per_call = per_call_passthrough_headers(handler.passthrough_headers)
+        responses: list[Response] = []
         result = await handler.execute(
-            document, variables=variables or None, headers=per_call
+            document, variables=variables or None, headers=per_call,
+            _response_sink=responses.append if response_adapter is not None else None,
         )
         errors = result.get("errors")
         if errors:
-            # Errors ride the MCP isError channel (raising), not the
-            # structured payload — output_schema describes success only.
-            raise ToolError("; ".join(_render_error(e) for e in errors))
+            message = "; ".join(_render_error(e) for e in errors)
+            if structured_errors:
+                extensions = errors[0].get("extensions") or {}
+                code = extensions.get("code")
+                status = extensions.get("http_status")
+                return _structured_tool_error(
+                    message,
+                    code=code if isinstance(code, str) and code else "TOOL_EXECUTION_ERROR",
+                    http_status=status if type(status) is int else None,
+                )
+            raise ToolError(message)
+        if response_adapter is not None:
+            try:
+                adapted = response_adapter.adapt(route, responses[0])
+                if isawaitable(adapted):
+                    adapted = await adapted
+                if not isinstance(adapted, ToolResult):
+                    raise TypeError("tool response adapter must return ToolResult")
+            except Exception:
+                logger.exception("Tool response adapter failed for %s %s", route.method, route.path)
+                message = "Tool response adapter failed."
+                if structured_errors:
+                    return _structured_tool_error(message, code="TOOL_RESPONSE_ADAPTER_FAILED")
+                raise ToolError(message) from None
+            return adapted
         data: Any = result.get("data") or {}
         for seg in domain_path:
             data = (data or {}).get(seg, {})
@@ -351,10 +394,8 @@ def _register_field_tool(
         if result_envelope == "direct":
             return data
         if callable(result_envelope):
-            import inspect
-
             out = result_envelope(route, data)
-            if inspect.isawaitable(out):
+            if isawaitable(out):
                 out = await out
             return out
         return {"data": data}
@@ -369,10 +410,15 @@ def _register_field_tool(
     for arg_name in arg_names:
         ann = _py_annotation(field.args[arg_name].type, nullable=True)
         lines.append(f"    {arg_name}: {ann} = _UNSET,")
-    lines.append(f"    {proj_name}: str | None = None,")
-    lines.append(") -> dict:")
+    if response_adapter is None:
+        lines.append(f"    {proj_name}: str | None = None,")
+    if response_adapter is None and not structured_errors:
+        lines.append(") -> dict:")
+    else:
+        lines.append("):")
     body = "{" + ", ".join(f'"{a}": {a}' for a in arg_names) + "}"
-    lines.append(f"    return await run({body}, fields={proj_name})")
+    projection = f", fields={proj_name}" if response_adapter is None else ""
+    lines.append(f"    return await run({body}{projection})")
     src = textwrap.dedent("\n".join(lines))
     ns: dict[str, Any] = {"Any": Any, "run": run, "_UNSET": _UNSET}
     exec(compile(src, f"<route-tools:{field_name}>", "exec"), ns)  # noqa: S102 - generated from the schema
@@ -385,14 +431,16 @@ def _register_field_tool(
     # already say (~27% of the catalog, zero information gain).
     sdl_args = ", ".join(f"{a}: {_sdl_type(field.args[a].type)}" for a in arg_names)
     signature = f"{field_name}({sdl_args}): {_sdl_type(field.type)}"
-    description = (field.description or "").strip()
+    source_description = route.description if response_adapter is not None else field.description
+    description = (source_description or "").strip()
     parts = [description] if description else []
-    parts.append(f"GraphQL: `{signature}`")
-    parts.append(
-        f"`{proj_name}` (optional): pass `{ '{ id title }' }`-style "
-        "selection to fetch only those fields — smaller responses. "
-        "Omit for the full type."
-    )
+    if response_adapter is None:
+        parts.append(f"GraphQL: `{signature}`")
+        parts.append(
+            f"`{proj_name}` (optional): pass `{ '{ id title }' }`-style "
+            "selection to fetch only those fields — smaller responses. "
+            "Omit for the full type."
+        )
     description = "\n\n".join(parts)
 
     # MCP spec: output schemas must be object types — the default "data"
@@ -401,11 +449,14 @@ def _register_field_tool(
     # cannot be described by an MCP output schema); a callable envelope's
     # shape is unknown, so no output schema is advertised.
     data_schema = _json_schema(field.type, max_depth=max_depth)
-    if result_envelope == "data":
+    output_schema: dict[str, Any] | None
+    if response_adapter is not None:
+        output_schema = response_adapter.output_schema
+    elif result_envelope == "data":
         payload_schema = data_schema
         if not is_non_null_type(field.type):
             payload_schema = _null_union(payload_schema)
-        output_schema: dict[str, Any] | None = {
+        output_schema = {
             "type": "object",
             "properties": {"data": payload_schema},
             "required": ["data"],
@@ -429,6 +480,8 @@ def _register_field_tool(
             "response shrinks to the selection. Omit for the full type.",
         }
     }
+    if response_adapter is not None:
+        properties.clear()
     required_names: list[str] = []
     for arg_name in arg_names:
         arg = field.args[arg_name]
@@ -689,6 +742,8 @@ def register_route_tools(
     plan: ToolPlan | None = None,
     max_selection_depth: int | None = None,
     result_envelope: ResultEnvelope = "data",
+    response_adapters: Mapping[tuple[str, str], ToolResponseAdapter] | None = None,
+    structured_errors: bool = False,
 ) -> int:
     """Register one tool per route — the whole toolset of tools mode.
 
@@ -699,6 +754,12 @@ def register_route_tools(
     of tools registered."""
     if plan is None:
         plan = plan_route_tools(handler)
+    adapters = response_adapters or {}
+    for address in adapters:
+        if sum((route.method, route.path) == address for route, *_ in plan) != 1:
+            raise GQLMCPConfigError(
+                f"tool response adapter must match exactly one exposed tool route: {address!r}"
+            )
     for route, field, domain_path, tool_name in plan:
         _register_field_tool(
             mcp,
@@ -711,5 +772,7 @@ def register_route_tools(
             max_depth=_selection_budget(handler, domain_path, max_selection_depth),
             tool_name=tool_name,
             result_envelope=result_envelope,
+            response_adapter=adapters.get((route.method, route.path)),
+            structured_errors=structured_errors,
         )
     return len(plan)

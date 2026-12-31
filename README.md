@@ -958,8 +958,10 @@ status, decoded/sanitized body, headers and prior details (codec errors
 included); returning `None` keeps the default, returning `MappedError`
 replaces message/code and extends extensions. `max_error_body_bytes`
 (default 500 bytes, `None` unlimited) bounds the default error text, and
-`max_response_bytes` caps any response body while streaming
-(`RESPONSE_TOO_LARGE` + `limit`, no partial content).
+`max_response_bytes` rejects oversized route responses (`RESPONSE_TOO_LARGE`
++ `limit`, no partial content). It bounds bytes sent into the in-process ASGI
+transport and the decoded body, not memory allocated inside the route or the
+size of the final encoded MCP result.
 
 In `graphql` / `progressive` modes any GraphQL error list stays inside the
 success envelope by default; `errors_as_tool_error=True` raises fastmcp's
@@ -967,6 +969,51 @@ success envelope by default; `errors_as_tool_error=True` raises fastmcp's
 `result_envelope` picks the success shape: `"data"` (default `{"data": …}`),
 `"direct"` (the route payload itself in structured content), or a callable
 `(RouteInfo, payload) -> output`.
+
+### Native MCP results for selected tools
+
+In `mode="tools"`, opt individual routes into native MCP results with
+`tool_response_adapters`. Keys are uppercase HTTP methods and exact FastAPI
+path templates, including router prefixes. An adapter sees the actual successful
+HTTP response before GraphQL output decoding. It returns a FastMCP `ToolResult`
+and can be sync or async:
+
+```python
+from fastmcp.tools import ToolResult
+from fastapi_mcp_neo import FastAPIMCP, ToolResponseAdapter
+
+
+def export_result(route, response):
+    if response.status_code in (202, 204):
+        return ToolResult(structured_content={"http_status": response.status_code})
+    return ToolResult(content=response.text)
+
+
+mcp = FastAPIMCP(
+    app,
+    mode="tools",
+    max_response_bytes=8 << 20,
+    tool_response_adapters={
+        ("POST", "/reports/export"): ToolResponseAdapter(export_result),
+    },
+    structured_tool_errors=True,
+)
+```
+
+An adapter owns the entire success result (e.g. text, an `EmbeddedResource`,
+or a status object). It replaces `result_envelope` and `fields` projection for
+that tool only. Set `ToolResponseAdapter(..., output_schema=...)` only when
+**every** success produces structured content matching that object schema.
+Content-only or mixed results should omit it. Ordinary tools keep their
+existing output and schema. Finite streamed bodies can be collected into one
+result; this is not live streaming or SSE forwarding. A byte limit is required.
+
+`structured_tool_errors=True` keeps the usual error message and sets
+`isError=true` with `structuredContent.code` and, when available, `http_status`.
+`error_mapper` still decides the route error code and message first. Arbitrary
+GraphQL extensions and upstream bodies are not copied into structured error
+content. Without this option, existing `ToolError` behavior is unchanged.
+Neither option changes GraphQL or progressive mode.
 
 ### Root OpenAPI metadata: `openapi_extra` and an exposure predicate
 

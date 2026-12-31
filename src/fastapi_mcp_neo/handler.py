@@ -23,6 +23,7 @@ from graphql import (
     execute as execute_document,
 )
 from graphql.validation import specified_rules, validate
+from httpx import Response
 from opentelemetry import trace
 
 from fastapi_mcp_neo.depth_guard import parse_guarded
@@ -81,6 +82,7 @@ class RouterGraphQLHandler:
         openapi_extra_filter: Callable[[Mapping[str, Any]], bool] | None = None,
         route_policy: RoutePolicyFn | None = None,
         structure: Sequence[StructureFolder] | None = None,
+        _native_tool_routes: frozenset[tuple[str, str]] = frozenset(),
     ) -> None:
         if max_depth is not None and max_depth < 1:
             raise ValueError("max_depth must be >= 1, or None to disable")
@@ -158,6 +160,7 @@ class RouterGraphQLHandler:
             openapi_extra_filter=openapi_extra_filter,
             route_policy=route_policy,
             structure=structure,
+            _native_tool_routes=_native_tool_routes,
         )
         routes, skips = scanner.scan(self._types)
         self._builder = SchemaBuilder(
@@ -271,6 +274,7 @@ class RouterGraphQLHandler:
         variables: dict[str, Any] | None = None,
         operation_name: str | None = None,
         headers: Mapping[str, str] | None = None,
+        _response_sink: Callable[[Response], None] | None = None,
     ) -> dict[str, Any]:
         """Execute a GraphQL query against the app's routes.
 
@@ -300,7 +304,7 @@ class RouterGraphQLHandler:
                 document,
                 variable_values=variables or {},
                 operation_name=operation_name,
-                context_value=InvocationContext(headers=headers),
+                context_value=InvocationContext(headers=headers, response_sink=_response_sink),
             )
             if isawaitable(result):
                 result = await result

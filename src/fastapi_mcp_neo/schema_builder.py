@@ -114,6 +114,10 @@ def _resolver(route: RouteInfo, invoker: RouteInvoker, hook: ExtraHeaders | None
             headers = await resolve_extra_headers(hook, route, headers)
         if rename:
             kwargs = {rename.get(k, k): v for k, v in kwargs.items()}
+        if isinstance(context, InvocationContext) and context.response_sink is not None:
+            return await invoker.invoke(
+                route, kwargs, extra_headers=headers, response_sink=context.response_sink
+            )
         return await invoker.invoke(route, kwargs, extra_headers=headers)
 
     return resolve

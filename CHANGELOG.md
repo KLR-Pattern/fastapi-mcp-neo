@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Native MCP responses and structured errors in tools mode.** Opt individual
+  routes into `ToolResponseAdapter` to return native `ToolResult` values before
+  GraphQL output decoding, including text, resources and empty 202/204 status
+  results. Untouched tools keep their result shape, projection and output schema.
+  `structured_tool_errors=True` keeps `isError` and exposes the mapped error
+  code and available HTTP status in structured content.
+
+### Fixed
+
+- `max_response_bytes` now rejects overflowing ASGI chunks before the HTTP
+  transport buffers them. The decoded body is checked separately, and an
+  interrupted response is never returned as a successful native tool result.
+
 ## 0.21.0 (2026-12-31)
 
 ### Added

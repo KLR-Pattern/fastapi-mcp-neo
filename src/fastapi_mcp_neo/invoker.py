@@ -28,6 +28,7 @@ from graphql import GraphQLError, GraphQLScalarType
 from httpx import ASGITransport, AsyncClient, HTTPError, Response
 from opentelemetry import trace
 
+from fastapi_mcp_neo.asgi_response import BoundedASGITransport, ResponseTooLarge
 from fastapi_mcp_neo.form_codec import FormCodec, FormCodecError
 from fastapi_mcp_neo.response_codec import (
     ResponseCodec,
@@ -116,16 +117,6 @@ def _truncate_text(text: str, limit: int | None) -> str:
     return encoded[:limit].decode("utf-8", errors="ignore") + "…"
 
 
-class _ResponseTooLarge(Exception):
-    """Internal signal: a response body crossed ``max_response_bytes``."""
-
-    def __init__(self, limit: int, status: int, headers: Mapping[str, str]) -> None:
-        super().__init__(f"response exceeds {limit} bytes")
-        self.limit = limit
-        self.status = status
-        self.headers = {str(k).lower(): v for k, v in headers.items()}
-
-
 @dataclass(frozen=True)
 class RequestPlan:
     """A materialized HTTP request, pure data for easy testing."""
@@ -152,6 +143,7 @@ class InvocationContext:
     """
 
     headers: Mapping[str, str] | None = None
+    response_sink: Callable[[Response], None] | None = None
 
 
 def filter_passthrough_headers(
@@ -560,6 +552,8 @@ class RouteInvoker:
                     # 500 body (parity holds); the error MESSAGE is still
                     # sanitized below so the trace never reaches agents.
                     raise_app_exceptions=False,
+                ) if self._max_response_bytes is None else BoundedASGITransport(
+                    self._app, self._max_response_bytes
                 ),
                 base_url="http://fastapi-mcp-neo.local",
                 timeout=self._timeout,
@@ -581,8 +575,9 @@ class RouteInvoker:
         kwargs: Mapping[str, Any],
         *,
         extra_headers: Mapping[str, str] | None = None,
+        response_sink: Callable[[Response], None] | None = None,
     ) -> Any:
-        """Execute one route and return its JSON response."""
+        """Execute a route and decode its response, or pass 2xx to a tool sink."""
         await self.start()
         client = self._client
         if client is None:  # pragma: no cover - start() guarantees a client
@@ -634,7 +629,7 @@ class RouteInvoker:
                     status=504,
                 )
             ) from exc
-        except _ResponseTooLarge as exc:
+        except ResponseTooLarge as exc:
             raise await self._bridge_error(
                 RouteError(
                     route=route,
@@ -671,6 +666,14 @@ class RouteInvoker:
             raise await self._bridge_error(
                 self._http_error_context(route, response)
             )
+        if response_sink is not None:
+            if response.extensions.get("neo_incomplete_body"):
+                raise await self._bridge_error(RouteError(
+                    route=route, code="INCOMPLETE_RESPONSE", status=502,
+                    message=f"{route.method} {route.path} -> incomplete response body",
+                ))
+            response_sink(response)
+            return None
         if route.output.kind is OutputKind.VOID:
             # "No response body" is the DECLARED contract (-> None / 204): the
             # field is a Boolean success flag and whatever body a route
@@ -699,9 +702,7 @@ class RouteInvoker:
             raise await self._map_graphql_error(route, exc) from exc
 
     async def _send(self, client: AsyncClient, plan: RequestPlan) -> Response:
-        """One HTTP call, streaming the body so ``max_response_bytes`` is
-        enforced while reading (a body already over the cap is never fully
-        buffered)."""
+        """Bound decoded bytes as well as the raw ASGI bytes."""
         limit = self._max_response_bytes
         async with client.stream(
             plan.method,
@@ -717,19 +718,20 @@ class RouteInvoker:
                 return response
             declared = headers.get("content-length")
             if declared is not None and declared.isdigit() and int(declared) > limit:
-                raise _ResponseTooLarge(limit, response.status_code, headers)
+                raise ResponseTooLarge(limit, response.status_code, headers)
             chunks = bytearray()
             async for chunk in response.aiter_bytes():
+                if len(chunks) + len(chunk) > limit:
+                    raise ResponseTooLarge(limit, response.status_code, headers)
                 chunks.extend(chunk)
-                if len(chunks) > limit:
-                    raise _ResponseTooLarge(limit, response.status_code, headers)
-            return Response(
-                response.status_code,
-                headers=response.headers,
-                content=bytes(chunks),
-                request=response.request,
-                extensions=response.extensions,
+            # aiter_bytes already decoded the body; don't decode it again
+            # when constructing the read response. Keep the original headers.
+            buffered = Response(
+                response.status_code, content=bytes(chunks),
+                request=response.request, extensions=response.extensions,
             )
+            buffered.headers = response.headers
+            return buffered
 
     def _http_error_context(self, route: RouteInfo, response: Response) -> RouteError:
         """The default non-2xx error context: JSON body when the route sent

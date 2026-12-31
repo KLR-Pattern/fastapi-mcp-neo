@@ -37,6 +37,7 @@ from fastapi_mcp_neo.scanner import (
     SkipRecord,
 )
 from fastapi_mcp_neo.structure import StructureFolder, StructureLeaf
+from fastapi_mcp_neo.tool_response import ToolResponseAdapter
 
 # Derived from installed metadata (pyproject is the single source of truth).
 # A hardcoded copy here already drifted once (0.4.0 while shipping 0.5.0);
@@ -69,6 +70,7 @@ __all__ = [
     "RoutePolicyFn",
     "StructureFolder",
     "StructureLeaf",
+    "ToolResponseAdapter",
     "FormCodec",
     "FormCodecError",
     "form_models",

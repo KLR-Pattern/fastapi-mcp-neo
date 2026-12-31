@@ -943,7 +943,9 @@ class RouterScanner:
         openapi_extra_filter: Callable[[Mapping[str, Any]], bool] | None = None,
         route_policy: RoutePolicyFn | None = None,
         structure: Sequence[StructureFolder] | None = None,
+        _native_tool_routes: frozenset[tuple[str, str]] = frozenset(),
     ) -> None:
+        self._native_tool_routes = _native_tool_routes
         if structure is not None and (include_tags is not None or exclude_tags is not None):
             raise GQLMCPConfigError(
                 "structure cannot be combined with include_tags or exclude_tags"
@@ -1334,9 +1336,17 @@ class RouterScanner:
             skips.append(SkipRecord(route.path, method, reason, tags=str_tags))
 
         flat = _flatten_params(route.dependant)
-        response_annotation, response_reason, codec_owned, declared = _response_plan(
-            route, method, _response_annotation(route), self._response_codec
-        )
+        native_tool = (method, route.path) in self._native_tool_routes
+        if native_tool:
+            # The generated tool document still validates/coerces arguments
+            # through GraphQL. The HTTP response is delivered to the tool
+            # sink, not passed through the GraphQL output type or a codec.
+            response_annotation = type(None)
+            response_reason, codec_owned, declared = None, False, ""
+        else:
+            response_annotation, response_reason, codec_owned, declared = _response_plan(
+                route, method, _response_annotation(route), self._response_codec
+            )
         header_params, header_reason = _header_params(flat, self._passthrough_headers)
         body_fields, form_params, form_reason = _form_params(
             flat, route, method, self._form_codec
@@ -1373,7 +1383,7 @@ class RouterScanner:
                     )
                     return None
                 gnames[gname_] = p_.name
-        response_filter = response_filter_kwarg(route)
+        response_filter = None if native_tool else response_filter_kwarg(route)
         try:
             response_annotation, typevar_response, param_reasons = _trial_route_types(
                 types,
