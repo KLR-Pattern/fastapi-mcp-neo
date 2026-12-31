@@ -7,7 +7,7 @@ configuration problems surface at startup, not at first query.
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from inspect import isawaitable
 from typing import Any
 
@@ -76,6 +76,7 @@ class RouterGraphQLHandler:
         error_mapper: ErrorMapper | None = None,
         max_error_body_bytes: int | None = 500,
         max_response_bytes: int | None = None,
+        openapi_extra_filter: Callable[[Mapping[str, Any]], bool] | None = None,
     ) -> None:
         if max_depth is not None and max_depth < 1:
             raise ValueError("max_depth must be >= 1, or None to disable")
@@ -85,6 +86,10 @@ class RouterGraphQLHandler:
             raise TypeError("extra_headers must be a callable (HeaderContext) -> headers")
         if error_mapper is not None and not callable(error_mapper):
             raise TypeError("error_mapper must be callable (RouteError) -> MappedError | None")
+        if openapi_extra_filter is not None and not callable(openapi_extra_filter):
+            raise TypeError(
+                "openapi_extra_filter must be callable (openapi_extra) -> bool"
+            )
         self._invoker = RouteInvoker(
             app,
             timeout=request_timeout,
@@ -137,6 +142,7 @@ class RouterGraphQLHandler:
             form_codec=form_codec,
             response_codec=response_codec,
             exclude_deprecated=exclude_deprecated,
+            openapi_extra_filter=openapi_extra_filter,
         ).scan(self._types)
         self._builder = SchemaBuilder(
             routes, self._invoker, self._types, extra_headers=extra_headers

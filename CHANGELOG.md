@@ -1,3 +1,5 @@
+# Changelog
+
 ## Unreleased
 
 ### Added
@@ -27,8 +29,20 @@
   payload itself in structured content and advertises the payload's object
   schema when it is an object type, a callable `(RouteInfo, payload) -> out`
   wraps it as the deployment chooses (no output schema advertised).
+- **Root OpenAPI operation metadata (`openapi_extra`) and a generic exposure
+  predicate.** `RouteInfo.openapi_extra` now carries the route's own
+  `openapi_extra` overlaid with every non-standard key on the operation in
+  the app's ROOT OpenAPI document (`app.openapi()`, so post-processing
+  markers are respected; standard OpenAPI operation fields stay out). The
+  bridge never interprets a key — `FastAPIMCP(..., openapi_extra_filter=...)`
+  / `RouterGraphQLHandler` / `RouterScanner` take `(extra) -> bool`; a route
+  whose predicate returns False is excluded with a recorded skip
+  (`excluded by openapi_extra_filter`) visible in `readiness()`, so
+  deployments can honor their own `x-*` exposure markers without
+  re-implementing selection. A raising predicate fails construction with
+  the route named. Metadata is available to hooks/customizers and the
+  filtered candidate pool follows into every mode and the domain registry.
 
-# Changelog
 
 ## 0.20.0 (2026-12-31)
 

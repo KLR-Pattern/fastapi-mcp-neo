@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import fnmatch
 import logging
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, TypeVar, get_origin
@@ -86,6 +86,57 @@ STRUCTURED_PLAN = OutputPlan(OutputKind.STRUCTURED)
 # Priority when a route registers multiple verbs (e.g. @app.api_methods).
 _VERB_PRIORITY = ("GET", "POST", "PUT", "PATCH", "DELETE")
 _MUTATION_VERBS = {"POST", "PUT", "PATCH", "DELETE"}
+# Standard OpenAPI Operation Object fields: any other key on an operation is
+# an extension/extra (x-* markers, openapi_extra merges, post-processing).
+_OPENAPI_OPERATION_STANDARD = frozenset(
+    {
+        "tags",
+        "summary",
+        "description",
+        "externalDocs",
+        "operationId",
+        "parameters",
+        "requestBody",
+        "responses",
+        "callbacks",
+        "deprecated",
+        "security",
+        "servers",
+    }
+)
+
+
+def _openapi_document_operations(app: Any) -> dict[tuple[str, str], Mapping[str, Any]]:
+    """The app's root OpenAPI document operations, keyed by (METHOD, path).
+
+    The root document is the deployment's declared API surface; reading it
+    lets route metadata include what ``app.openapi()`` post-processing (or
+    ``openapi_extra`` markers) puts on an operation. Apps without a usable
+    OpenAPI document simply contribute nothing — scanning never fails on it.
+    """
+    get_openapi = getattr(app, "openapi", None)
+    if not callable(get_openapi):
+        return {}
+    try:
+        document = get_openapi()
+    except Exception as exc:  # pragma: no cover - defensive: bad custom openapi()
+        logger.debug(
+            "fastapi-mcp-neo: app.openapi() unavailable (%s); "
+            "root OpenAPI operation metadata skipped",
+            exc,
+        )
+        return {}
+    paths = document.get("paths") if isinstance(document, Mapping) else None
+    if not isinstance(paths, Mapping):
+        return {}
+    operations: dict[tuple[str, str], Mapping[str, Any]] = {}
+    for path, item in paths.items():
+        if not isinstance(path, str) or not isinstance(item, Mapping):
+            continue
+        for method, operation in item.items():
+            if isinstance(method, str) and isinstance(operation, Mapping):
+                operations[(method.upper(), path)] = operation
+    return operations
 
 # Route-level serialization kwargs that reshape the response AFTER
 # validation — the JSON the resolver sees may lack keys (or use different
@@ -174,6 +225,12 @@ class RouteInfo:
     # mode may name tools after it (``name_from="operation_id"``); the
     # GraphQL field name is always the function name.
     operation_id: str | None = None
+    # Non-standard operation keys from the root OpenAPI document (what
+    # ``app.openapi()`` emits, including ``openapi_extra`` merges and any
+    # post-processing x-* markers), overlay-ed on the route's own
+    # ``openapi_extra``. Generic metadata only: the bridge never interprets
+    # a key — ``openapi_extra_filter`` or a later policy hook does.
+    openapi_extra: Mapping[str, Any] = field(default_factory=dict)
     status_code: int | None = None  # the declared status (202, 204, …); 200 = unset
     # Output classification computed once at scan time (_classify_output):
     # the single source the startup notice, ReadinessReport, and the SDL
@@ -825,6 +882,26 @@ def _iter_api_routes(routes: Iterable[Any]) -> Iterator[Any]:
             yield route
 
 
+def _route_openapi_extra(
+    route: Any,
+    method: str,
+    openapi_operations: Mapping[tuple[str, str], Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Merge the route's own ``openapi_extra`` with the root OpenAPI
+    operation's non-standard keys (the root document wins — it reflects
+    post-processing). Keys are kept verbatim; no business key is special."""
+    extra: dict[str, Any] = {}
+    own = getattr(route, "openapi_extra", None)
+    if isinstance(own, Mapping):
+        extra.update(own)
+    operation = openapi_operations.get((method, route.path))
+    if operation is not None:
+        for key, value in operation.items():
+            if key not in _OPENAPI_OPERATION_STANDARD:
+                extra[key] = value
+    return extra
+
+
 class RouterScanner:
     """Scans ``app.routes`` into ``RouteInfo`` / ``SkipRecord`` lists."""
 
@@ -841,8 +918,14 @@ class RouterScanner:
         custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
         form_codec: FormCodec | None = None,
         response_codec: ResponseCodec | None = None,
+        openapi_extra_filter: Callable[[Mapping[str, Any]], bool] | None = None,
     ) -> None:
+        if openapi_extra_filter is not None and not callable(openapi_extra_filter):
+            raise TypeError(
+                "openapi_extra_filter must be callable (openapi_extra) -> bool"
+            )
         self._app = app
+        self._openapi_extra_filter = openapi_extra_filter
         self._custom_scalars = custom_scalars
         self._form_codec = form_codec
         self._response_codec = response_codec
@@ -868,6 +951,7 @@ class RouterScanner:
         types = types or TypeBuilder(custom_scalars=self._custom_scalars)
         routes: list[RouteInfo] = []
         skips: list[SkipRecord] = []
+        openapi_operations = _openapi_document_operations(self._app)
 
         for r in _iter_api_routes(self._app.routes):
 
@@ -888,6 +972,26 @@ class RouterScanner:
             # OpenAPI allows Enum tags; only string tags participate (the
             # same rule as domain grouping in _build_route_info).
             route_tags = tuple(t for t in (r.tags or ()) if isinstance(t, str))
+            openapi_extra = _route_openapi_extra(
+                r, method, openapi_operations
+            )
+            if self._openapi_extra_filter is not None:
+                try:
+                    declared_exposed = self._openapi_extra_filter(openapi_extra)
+                except Exception as exc:
+                    raise ValueError(
+                        f"openapi_extra_filter failed for {method} {r.path}: {exc}"
+                    ) from exc
+                if not declared_exposed:
+                    skips.append(
+                        SkipRecord(
+                            r.path,
+                            method,
+                            "excluded by openapi_extra_filter",
+                            tags=route_tags,
+                        )
+                    )
+                    continue
             if self._exclude_tags and _tags_match(route_tags, self._exclude_tags):
                 continue
             if self._include_tags is not None and not _tags_match(
@@ -923,7 +1027,9 @@ class RouterScanner:
                 )
                 continue
 
-            route_info = self._build_route_info(r, method, types, skips, force)
+            route_info = self._build_route_info(
+                r, method, types, skips, force, openapi_extra
+            )
             if route_info is not None:
                 routes.append(route_info)
 
@@ -976,6 +1082,7 @@ class RouterScanner:
         types: TypeBuilder,
         skips: list[SkipRecord],
         force: str | None = None,
+        openapi_extra: Mapping[str, Any] | None = None,
     ) -> RouteInfo | None:
         str_tags = tuple(t for t in route.tags or () if isinstance(t, str))
 
@@ -1065,6 +1172,7 @@ class RouterScanner:
             force=force,
             requires_auth=requires_auth,
             operation_id=operation_id,
+            openapi_extra=dict(openapi_extra or {}),
             status_code=declared_status_code(route),
             output=_classify_output(
                 response_annotation,

@@ -896,6 +896,36 @@ carries the text, codec or not. A declared `status_code=202` is cited in the
 field description ("Answers 202 Accepted") — the `Boolean` contract for
 bodyless routes is unchanged.
 
+### Error semantics, result envelope and response limits
+
+Route failures are GraphQL field errors (`METHOD /path -> status: body` with
+`code=HTTP_<status>` + `http_status`, 3xx included; timeouts `TIMEOUT`/504,
+transport failures `TRANSPORT_ERROR`). `error_mapper=` is the policy port:
+`(RouteError) -> MappedError | None` (sync or async) sees the route, code,
+status, decoded/sanitized body, headers and prior details (codec errors
+included); returning `None` keeps the default, returning `MappedError`
+replaces message/code and extends extensions. `max_error_body_bytes`
+(default 500 bytes, `None` unlimited) bounds the default error text, and
+`max_response_bytes` caps any response body while streaming
+(`RESPONSE_TOO_LARGE` + `limit`, no partial content).
+
+In `graphql` / `progressive` modes any GraphQL error list stays inside the
+success envelope by default; `errors_as_tool_error=True` raises fastmcp's
+`ToolError` instead so MCP reports `isError=true`. In `tools` mode
+`result_envelope` picks the success shape: `"data"` (default `{"data": …}`),
+`"direct"` (the route payload itself in structured content), or a callable
+`(RouteInfo, payload) -> output`.
+
+### Root OpenAPI metadata: `openapi_extra` and an exposure predicate
+
+`RouteInfo.openapi_extra` carries the route's own `openapi_extra` overlaid
+with the non-standard keys of its operation in the app's root OpenAPI
+document (`app.openapi()`, so post-processing markers are respected). The
+bridge never interprets a key; pass `openapi_extra_filter=` with your own
+predicate `(extra) -> bool` to exclude routes declared hidden by your
+markers (`excluded by openapi_extra_filter` in `readiness()`), without
+hardcoding marker names in the library.
+
 ### Server-side headers: the `extra_headers` hook
 
 `passthrough_headers` is the *untrusted* side of the header boundary: a

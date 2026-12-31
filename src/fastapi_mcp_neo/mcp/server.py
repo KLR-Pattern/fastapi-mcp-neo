@@ -293,6 +293,18 @@ class FastAPIMCP:
             it is an object type (otherwise no output schema); a callable
             envelope advertises none. Ignored in ``graphql`` /
             ``progressive`` modes.
+        openapi_extra_filter: A generic exposure predicate over each route's
+            ``openapi_extra`` mapping, ``(extra) -> bool``. The mapping is the
+            route's own ``openapi_extra`` overlaid with the non-standard
+            (``x-*`` / extra) keys of the operation in the app's ROOT OpenAPI
+            document (so ``app.openapi()`` post-processing is respected). The
+            bridge never interprets a key: the deployment supplies the
+            predicate with its own marker semantics (e.g. exclude when
+            ``extra.get("x-my-marker") == "EXCLUDED"``). A route whose
+            predicate returns False is excluded as a recorded skip
+            (``excluded by openapi_extra_filter``), visible in readiness();
+            the predicate raising fails construction with the route named.
+            Metadata is also available on ``RouteInfo.openapi_extra``.
     """
 
     def __init__(
@@ -328,6 +340,7 @@ class FastAPIMCP:
         max_response_bytes: int | None = None,
         errors_as_tool_error: bool = False,
         result_envelope: "ResultEnvelope" = "data",
+        openapi_extra_filter: Callable[[Mapping[str, Any]], bool] | None = None,
     ) -> None:
         if max_selection_depth is not None and max_selection_depth < 1:
             raise GQLMCPConfigError(
@@ -388,6 +401,7 @@ class FastAPIMCP:
             error_mapper=error_mapper,
             max_error_body_bytes=max_error_body_bytes,
             max_response_bytes=max_response_bytes,
+            openapi_extra_filter=openapi_extra_filter,
         )
         self._resolved_mode = self._resolve_mode(mode)
         route_count = len(self._handler.routes)
