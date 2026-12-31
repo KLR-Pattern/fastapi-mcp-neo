@@ -4,6 +4,15 @@
 
 ### Added
 
+- **Explicit route folders in GraphQL and progressive modes (#23).**
+  `structure=[StructureFolder(...)]` is an exact route whitelist and replaces
+  tag-based layout. Use `StructureLeaf(field=..., tag=...)` to disambiguate
+  by original tag. Folder descriptions appear in the full and progressive
+  SDL, including write-only domains. Explicit selection overrides mutation,
+  hidden and deprecated filters, but not route policy vetoes or bridge
+  limits; conflicting declarations fail at construction. The progressive
+  toolset is unchanged. Intentional exclusions are audited via
+  `readiness().policy_excluded` and do not make `ready` false.
 - **Unified per-route `route_policy` port (exposure + metadata).**
   `FastAPIMCP(..., route_policy=callback)` / `RouterGraphQLHandler` /
   `RouterScanner` call a deployment-side `(RouteInfo) -> RoutePolicy | None`

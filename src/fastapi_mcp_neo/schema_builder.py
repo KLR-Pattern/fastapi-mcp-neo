@@ -13,7 +13,7 @@ is a request FastAPI will not 422.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from http import HTTPStatus
 from typing import Any, cast
 
@@ -31,6 +31,7 @@ from graphql import (
     Undefined,
 )
 
+from fastapi_mcp_neo.config import GQLMCPConfigError as GQLMCPConfigError
 from fastapi_mcp_neo.invoker import (
     ExtraHeaders,
     InvocationContext,
@@ -48,10 +49,6 @@ from fastapi_mcp_neo.type_builder import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-class GQLMCPConfigError(ValueError):
-    """Raised when the scanned routes cannot form a usable schema."""
 
 
 class DuplicateArgError(ValueError):
@@ -236,12 +233,17 @@ class SchemaBuilder:
         invoker: RouteInvoker,
         types: TypeBuilder | None = None,
         extra_headers: ExtraHeaders | None = None,
+        *,
+        folder_descriptions: Mapping[tuple[str, ...], str | None] | None = None,
     ) -> None:
+        self._folder_descriptions = dict(folder_descriptions or {})
         self._routes = list(routes)
         self._invoker = invoker
         self._types = types or TypeBuilder()
         self._extra_headers = extra_headers
-        self._used_type_names: dict[str, tuple[str, ...]] = {}
+        # A folder made entirely of underscores has an empty PascalCase
+        # prefix. Reserve the actual root names before allocating groups.
+        self._used_type_names: dict[str, tuple[str, ...]] = {"Query": (), "Mutation": ()}
         # (domain path, field name) -> field indexes consumed by the
         # progressive-disclosure tools. The composite key is what allows the
         # same field name in different domains (GraphQL only forbids name
@@ -344,11 +346,12 @@ class SchemaBuilder:
         ) -> Any:
             return {key: {} for key in _keys}
 
-        return GraphQLField(GraphQLNonNull(obj), resolve=resolve_group)
+        return GraphQLField(
+            GraphQLNonNull(obj), resolve=resolve_group,
+            description=self._folder_descriptions.get(path),
+        )
 
-    def _root_type(
-        self, tree: _Group, *, mutation: bool
-    ) -> GraphQLObjectType | None:
+    def _root_type(self, tree: _Group, *, mutation: bool) -> GraphQLObjectType | None:
         # Empty branches are dropped by _group_field's `if not fields`
         # chain — insert() only creates nodes on routed paths, so no
         # pre-pruning is needed here.
@@ -393,7 +396,6 @@ class SchemaBuilder:
             # validation at first execution, so fail fast with guidance instead.
             raise GQLMCPConfigError(
                 "fastapi-mcp-neo cannot build a mutation-only schema: GraphQL "
-                "requires a Query root type. Expose at least one GET route "
-                "(or drop allow_mutation)."
+                "requires a Query root type. Expose at least one query route."
             )
         return GraphQLSchema(query=query_type, mutation=mutation_type)

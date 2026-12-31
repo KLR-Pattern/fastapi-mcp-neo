@@ -36,6 +36,7 @@ from fastapi_mcp_neo.scanner import (
     RouterScanner,
     SkipRecord,
 )
+from fastapi_mcp_neo.structure import StructureFolder, StructureLeaf
 
 # Derived from installed metadata (pyproject is the single source of truth).
 # A hardcoded copy here already drifted once (0.4.0 while shipping 0.5.0);
@@ -66,6 +67,8 @@ __all__ = [
     "ErrorMapper",
     "RoutePolicy",
     "RoutePolicyFn",
+    "StructureFolder",
+    "StructureLeaf",
     "FormCodec",
     "FormCodecError",
     "form_models",

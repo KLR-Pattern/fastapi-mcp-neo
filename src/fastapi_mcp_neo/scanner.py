@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fnmatch
 import logging
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -24,6 +25,7 @@ from graphql import GraphQLScalarType
 from pydantic import BaseModel
 from pydantic.fields import FieldInfo
 
+from fastapi_mcp_neo.config import GQLMCPConfigError
 from fastapi_mcp_neo.domains import domains_for
 from fastapi_mcp_neo.form_codec import FormCodec
 from fastapi_mcp_neo.markers import read_force
@@ -35,6 +37,7 @@ from fastapi_mcp_neo.response_codec import (
     declared_response_classes,
     is_media_response,
 )
+from fastapi_mcp_neo.structure import StructureFolder, StructurePlan
 from fastapi_mcp_neo.type_builder import (
     TypeBuilder,
     UnsupportedFieldTypeError,
@@ -107,20 +110,24 @@ _OPENAPI_OPERATION_STANDARD = frozenset(
 )
 
 
-def _openapi_document_operations(app: Any) -> dict[tuple[str, str], Mapping[str, Any]]:
+def _openapi_document_operations(
+    app: Any, *, required: bool = False
+) -> dict[tuple[str, str], Mapping[str, Any]]:
     """The app's root OpenAPI document operations, keyed by (METHOD, path).
 
     The root document is the deployment's declared API surface; reading it
     lets route metadata include what ``app.openapi()`` post-processing (or
-    ``openapi_extra`` markers) puts on an operation. Apps without a usable
-    OpenAPI document simply contribute nothing — scanning never fails on it.
+    ``openapi_extra`` markers) puts on an operation. Explicit structure
+    with an exposure hook requires a usable document so a broken OpenAPI
+    hook cannot silently discard exposure metadata.
     """
-    get_openapi = getattr(app, "openapi", None)
-    if not callable(get_openapi):
-        return {}
     try:
-        document = get_openapi()
-    except Exception as exc:  # pragma: no cover - defensive: bad custom openapi()
+        document = app.openapi()
+    except Exception as exc:
+        if required:
+            raise GQLMCPConfigError(
+                "structure exposure policy could not read app.openapi()"
+            ) from exc
         logger.debug(
             "fastapi-mcp-neo: app.openapi() unavailable (%s); "
             "root OpenAPI operation metadata skipped",
@@ -129,6 +136,8 @@ def _openapi_document_operations(app: Any) -> dict[tuple[str, str], Mapping[str,
         return {}
     paths = document.get("paths") if isinstance(document, Mapping) else None
     if not isinstance(paths, Mapping):
+        if required:
+            raise GQLMCPConfigError("structure exposure policy requires an OpenAPI paths mapping")
         return {}
     operations: dict[tuple[str, str], Mapping[str, Any]] = {}
     for path, item in paths.items():
@@ -260,6 +269,7 @@ class SkipRecord:
     method: str
     reason: str
     tags: tuple[str, ...] = ()  # the route's string tags (which domain it belongs to)
+    intentional: bool = False  # an exposure decision, not a bridge failure
 
 
 @dataclass(frozen=True)
@@ -291,10 +301,16 @@ class ReadinessReport:
     protected: int = 0
 
     @property
+    def policy_excluded(self) -> tuple[SkipRecord, ...]:
+        """Intentional exclusions, also retained in ``skips`` for auditing."""
+        return tuple(skip for skip in self.skips if skip.intentional)
+
+    @property
     def ready(self) -> bool:
-        """True when nothing is skipped or degraded — assert this
-        in CI to pin the exposure you expect."""
-        return not (self.skips or self.degraded or self.degraded_fields)
+        """True when there are no bridge skips or degradations."""
+        return not (
+            any(not s.intentional for s in self.skips) or self.degraded or self.degraded_fields
+        )
 
 
 def build_readiness_report(
@@ -900,7 +916,7 @@ def _route_openapi_extra(
     own = getattr(route, "openapi_extra", None)
     if isinstance(own, Mapping):
         extra.update(own)
-    operation = openapi_operations.get((method, route.path))
+    operation = openapi_operations.get((method, getattr(route, "path_format", route.path)))
     if operation is not None:
         for key, value in operation.items():
             if key not in _OPENAPI_OPERATION_STANDARD:
@@ -926,7 +942,13 @@ class RouterScanner:
         response_codec: ResponseCodec | None = None,
         openapi_extra_filter: Callable[[Mapping[str, Any]], bool] | None = None,
         route_policy: RoutePolicyFn | None = None,
+        structure: Sequence[StructureFolder] | None = None,
     ) -> None:
+        if structure is not None and (include_tags is not None or exclude_tags is not None):
+            raise GQLMCPConfigError(
+                "structure cannot be combined with include_tags or exclude_tags"
+            )
+        self._structure = StructurePlan(structure) if structure is not None else None
         if openapi_extra_filter is not None and not callable(openapi_extra_filter):
             raise TypeError(
                 "openapi_extra_filter must be callable (openapi_extra) -> bool"
@@ -961,21 +983,17 @@ class RouterScanner:
             else frozenset(h.strip().lower() for h in passthrough_headers if h.strip())
         )
 
-    def scan(
-        self, types: TypeBuilder | None = None
-    ) -> tuple[list[RouteInfo], list[SkipRecord]]:
-        """Scan the app; ``types`` (shared TypeBuilder) trials response models."""
-        types = types or TypeBuilder(custom_scalars=self._custom_scalars)
-        routes: list[RouteInfo] = []
-        skips: list[SkipRecord] = []
-        openapi_operations = _openapi_document_operations(self._app)
+    @property
+    def folder_descriptions(self) -> Mapping[tuple[str, ...], str | None]:
+        """Descriptions keyed by the explicit folder paths used in the schema."""
+        return dict(self._structure.descriptions) if self._structure is not None else {}
 
+    def _route_candidates(self) -> Iterator[tuple[Any, str]]:
         for r in _iter_api_routes(self._app.routes):
-
             route_methods = r.methods or set()
-            verbs = sorted(route_methods & set(_VERB_PRIORITY), key=_VERB_PRIORITY.index)
+            verbs = [verb for verb in _VERB_PRIORITY if verb in route_methods]
             if not verbs:
-                continue  # HEAD / OPTIONS only
+                continue
             if len(verbs) > 1:
                 logger.warning(
                     "Route %s registers multiple verbs %s; using %s (priority order)",
@@ -983,37 +1001,130 @@ class RouterScanner:
                     sorted(route_methods),
                     verbs[0],
                 )
-            method = verbs[0]
+            yield r, verbs[0]
 
+    def _passes_openapi_filter(self, extra: Mapping[str, Any], method: str, path: str) -> bool:
+        if self._openapi_extra_filter is None:
+            return True
+        try:
+            return bool(self._openapi_extra_filter(extra))
+        except Exception as exc:
+            raise GQLMCPConfigError(
+                f"openapi_extra_filter failed for {method} {path}: {exc}"
+            ) from exc
+
+    def _scan_structure(
+        self,
+        structure: StructurePlan,
+        types: TypeBuilder,
+        skips: list[SkipRecord],
+        operations: Mapping[tuple[str, str], Mapping[str, Any]],
+    ) -> list[RouteInfo]:
+        # Resolve against original identities before any exclusions. A vetoed
+        # homonym must not redirect a bare reference to a different route.
+        candidates = [
+            RouteInfo(
+                r,
+                method,
+                r.path,
+                r.name,
+                tags=tuple(t for t in (r.tags or ()) if isinstance(t, str)),
+            )
+            for r, method in self._route_candidates()
+        ]
+        selected = structure.resolve(candidates)
+        addresses = Counter(
+            (method, candidate.path)
+            for candidate in candidates
+            for method in candidate.route.methods or ()
+        )
+        routes: list[RouteInfo] = []
+        for i, candidate in enumerate(candidates):
+            folders = selected.get(i)
+            if folders is None:
+                skips.append(
+                    SkipRecord(
+                        candidate.path,
+                        candidate.method,
+                        "not listed in structure",
+                        candidate.tags,
+                        intentional=True,
+                    )
+                )
+                continue
+            r, method, path = candidate.route, candidate.method, candidate.path
+            folder_labels = ", ".join(":".join(p) for p in sorted(folders))
+            label = (
+                f"structure folder(s) {folder_labels}, "
+                f"leaf {candidate.field_name!r} ({method} {path})"
+            )
+            if addresses[(method, path)] > 1:
+                raise GQLMCPConfigError(
+                    f"{label}: duplicate HTTP method and path; FastAPI dispatch cannot "
+                    "distinguish these registrations"
+                )
+            extra = _route_openapi_extra(r, method, operations)
+            if not self._passes_openapi_filter(extra, method, path):
+                raise GQLMCPConfigError(f"{label}: excluded by openapi_extra_filter")
+            # The explicit list replaces the tag/hidden/deprecated/verb gates,
+            # not the scanner's checks for what it can actually bridge.
+            route = self._build_route_info(r, method, types, skips, read_force(r.endpoint), extra)
+            if route is None:
+                raise GQLMCPConfigError(f"{label}: cannot bridge route: {skips[-1].reason}")
+            try:
+                route = self._apply_route_policy(route, skips)
+            except ValueError as exc:
+                raise GQLMCPConfigError(f"{label}: {exc}") from exc
+            if route is None:
+                raise GQLMCPConfigError(f"{label}: excluded by route_policy (expose=False)")
+            routes.append(replace(route, domains=frozenset(folders)))
+        return routes
+
+    def scan(self, types: TypeBuilder | None = None) -> tuple[list[RouteInfo], list[SkipRecord]]:
+        """Scan the app; ``types`` (shared TypeBuilder) trials response models."""
+        types = types or TypeBuilder(custom_scalars=self._custom_scalars)
+        skips: list[SkipRecord] = []
+        structure = self._structure
+        operations = _openapi_document_operations(
+            self._app,
+            required=structure is not None
+            and (self._route_policy is not None or self._openapi_extra_filter is not None),
+        )
+        routes = (
+            self._scan_structure(structure, types, skips, operations)
+            if structure is not None
+            else self._scan_default(types, skips, operations)
+        )
+        self._log_scan(routes, skips, types)
+        return routes, skips
+
+    def _scan_default(
+        self,
+        types: TypeBuilder,
+        skips: list[SkipRecord],
+        openapi_operations: Mapping[tuple[str, str], Mapping[str, Any]],
+    ) -> list[RouteInfo]:
+        routes: list[RouteInfo] = []
+        for r, method in self._route_candidates():
             # Tag filters: config-level, silent drop.
             # OpenAPI allows Enum tags; only string tags participate (the
             # same rule as domain grouping in _build_route_info).
             route_tags = tuple(t for t in (r.tags or ()) if isinstance(t, str))
-            openapi_extra = _route_openapi_extra(
-                r, method, openapi_operations
-            )
-            if self._openapi_extra_filter is not None:
-                try:
-                    declared_exposed = self._openapi_extra_filter(openapi_extra)
-                except Exception as exc:
-                    raise ValueError(
-                        f"openapi_extra_filter failed for {method} {r.path}: {exc}"
-                    ) from exc
-                if not declared_exposed:
-                    skips.append(
-                        SkipRecord(
-                            r.path,
-                            method,
-                            "excluded by openapi_extra_filter",
-                            tags=route_tags,
-                        )
+            openapi_extra = _route_openapi_extra(r, method, openapi_operations)
+            if not self._passes_openapi_filter(openapi_extra, method, r.path):
+                skips.append(
+                    SkipRecord(
+                        r.path,
+                        method,
+                        "excluded by openapi_extra_filter",
+                        tags=route_tags,
+                        intentional=True,
                     )
-                    continue
+                )
+                continue
             if self._exclude_tags and _tags_match(route_tags, self._exclude_tags):
                 continue
-            if self._include_tags is not None and not _tags_match(
-                route_tags, self._include_tags
-            ):
+            if self._include_tags is not None and not _tags_match(route_tags, self._include_tags):
                 continue
 
             # Deprecated filtering, same config-level silent drop. Routes that
@@ -1022,39 +1133,73 @@ class RouterScanner:
                 continue
 
             force = read_force(getattr(r, "endpoint", None))
-            effective_mutation = (
-                force == "mutation" if force else method in _MUTATION_VERBS
-            )
+            effective_mutation = force == "mutation" if force else method in _MUTATION_VERBS
             if effective_mutation and not self._allow_mutation:
                 skips.append(
-                    SkipRecord(r.path, method, "mutation endpoints are disabled "
-                              "(pass allow_mutation=True to expose them)",
-                              tags=route_tags)
+                    SkipRecord(
+                        r.path,
+                        method,
+                        "mutation endpoints are disabled (pass allow_mutation=True to expose them)",
+                        tags=route_tags,
+                    )
                 )
                 continue
-
 
             if not r.include_in_schema and not self._include_hidden:
                 skips.append(
                     SkipRecord(
-                r.path, method,
-                "hidden route (include_in_schema=False; pass include_hidden=True to expose it)",
-                tags=route_tags,
-            )
+                        r.path,
+                        method,
+                        "hidden route (include_in_schema=False; "
+                        "pass include_hidden=True to expose it)",
+                        tags=route_tags,
+                    )
                 )
                 continue
 
-            route_info = self._build_route_info(
-                r, method, types, skips, force, openapi_extra
+            # A vetoed route must not reserve schema names or contribute to
+            # degraded_fields. Give the policy the fully typed RouteInfo,
+            # but commit its types to the shared builder only if kept.
+            trial_types = (
+                TypeBuilder(custom_scalars=self._custom_scalars)
+                if self._route_policy is not None
+                else types
             )
-            if route_info is not None:
-                route_info = self._apply_route_policy(route_info, skips)
-                if route_info is not None:
-                    routes.append(route_info)
+            route_info = self._build_route_info(r, method, trial_types, skips, force, openapi_extra)
+            if route_info is None:
+                continue
+            route_info = self._apply_route_policy(route_info, skips)
+            if route_info is None:
+                continue
+            if trial_types is not types:
+                _trial_route_types(
+                    types,
+                    route_info.path,
+                    route_info.response_annotation,
+                    skip_response=(
+                        route_info.response_filter is not None
+                        or route_info.response_annotation is type(None)
+                    ),
+                    params_lists=(
+                        list(route_info.path_params),
+                        list(route_info.query_params),
+                        list(route_info.body_params),
+                        list(route_info.header_params),
+                        list(route_info.form_params),
+                    ),
+                )
+            routes.append(route_info)
 
-        if skips:
-            rendered = "; ".join(f"{s.method} {s.path}: {s.reason}" for s in skips)
-            logger.warning("fastapi-mcp-neo skipped %d route(s): %s", len(skips), rendered)
+        return routes
+
+    @staticmethod
+    def _log_scan(
+        routes: Sequence[RouteInfo], skips: Sequence[SkipRecord], types: TypeBuilder
+    ) -> None:
+        unexpected = [skip for skip in skips if not skip.intentional]
+        if unexpected:
+            rendered = "; ".join(f"{s.method} {s.path}: {s.reason}" for s in unexpected)
+            logger.warning("fastapi-mcp-neo skipped %d route(s): %s", len(unexpected), rendered)
 
         # Degraded-but-present routes deserve a startup notice too: the field
         # is callable but has NO field selection. Naming the cause (and the
@@ -1081,8 +1226,6 @@ class RouterScanner:
                 len(types.degraded_fields),
                 rendered,
             )
-        return routes, skips
-
     def _apply_route_policy(
         self, route_info: RouteInfo, skips: list[SkipRecord]
     ) -> RouteInfo | None:
@@ -1113,6 +1256,7 @@ class RouterScanner:
                     route_info.method,
                     "excluded by route_policy",
                     tags=route_info.tags,
+                    intentional=True,
                 )
             )
             return None

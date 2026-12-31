@@ -353,7 +353,8 @@ uses, and `assert report.ready` in CI to pin the exposure you expect.
 from fastapi_mcp_neo import RouterScanner
 
 report = RouterScanner(app, include_tags=["iam:*"]).readiness()
-report.ready            # False when anything is skipped or degraded
+report.ready            # False on a bridge skip or degradation, not on deliberate exclusion
+report.policy_excluded  # intentional exclusions (also included in report.skips)
 report.skips            # tuple[SkipRecord(path, method, reason, tags), ...]
 report.degraded         # tuple[DegradedRecord(path, method, field_name, reason, tags), ...]
 report.degraded_fields  # tuple[(Model.field, reason), ...] — unions and unmappable field types
@@ -600,6 +601,57 @@ shows **exactly the grouped query the agent must write** — nothing more, and
 with every description attached. **Discovery is scoped; execution is not**:
 `graphql_query` always runs against the full schema, so fields from different
 domains combine freely. All three modes: `mode="graphql" | "progressive" | "tools"`.
+
+### Explicit folders for GraphQL and progressive modes
+
+Pass `structure=` to expose an exact list of routes and choose where they
+appear in the schema. It does not change the FastAPI routes or OpenAPI tags.
+
+```python
+from fastapi_mcp_neo import FastAPIMCP, StructureFolder, StructureLeaf
+
+mcp = FastAPIMCP(app, mode="progressive", structure=[
+    StructureFolder(
+        name="workspace",
+        description="Find catalog entries or work on drafts.",
+        leaves=[StructureLeaf(field="list_items", tag="catalog:public")],
+        children=[StructureFolder(
+            name="drafts",
+            description="Drafts are private until published.",
+            leaves=["save_draft"],
+        )],
+    ),
+])
+```
+
+A bare string is the route's GraphQL field name (normally the endpoint
+function name) and must resolve uniquely. For homonyms, `StructureLeaf`
+uses an exact **original** tag: `"catalog:public"` is one tag string, not a
+folder path. The same route may appear in multiple folders; repeated
+references or conflicting fields in the same folder are configuration errors.
+Folder descriptions appear on the grouping fields in the full SDL and in
+progressive fragments. `list_domains()` still starts at the top level;
+`get_query_schema("workspace")` shows the entire subtree in one call.
+
+**Precedence:** `structure` replaces tag selection and tag layout. It cannot
+be combined with `include_tags` or `exclude_tags` and is not supported in
+`tools` mode. It is also available on `RouterGraphQLHandler` and `RouterScanner`.
+Without `structure`, the normal tag-based selection rules still apply.
+
+| Setting | With an explicit `structure` |
+|---|---|
+| `allow_mutation=False` | Does **not** make this instance read-only. Listed writes are exposed, and the MCP mutation tool is registered when the final schema contains mutations. For a read-only tree, list only read routes. |
+| `include_hidden=False` | A route with `include_in_schema=False` can still be explicitly exposed through the bridge. It stays hidden from FastAPI's OpenAPI document. |
+| `exclude_deprecated=True` | A listed deprecated route is exposed but still marked `@deprecated` in the SDL. |
+| `route_policy.expose=False` or `openapi_extra_filter` returning `False` | A listed, vetoed route fails construction. The tree cannot override the policy. The two policy hooks remain mutually exclusive. |
+| Unsupported route or missing codec | A listed route that the bridge cannot represent fails construction with a reason. The schema as a whole still needs at least one query route. |
+
+Unlisted routes are audited as `policy_excluded` and do not make
+`readiness().ready` false. The tree is not an authorization mechanism:
+FastAPI dependencies and selective MCP authentication still apply. Grouping
+also affects execution: GraphQL serializes **top-level** mutation fields;
+mutations nested under the same top-level folder may run concurrently.
+Folder nesting counts toward `max_depth`.
 
 ### Mounted into the same app
 

@@ -68,19 +68,6 @@ def _field_brief(name: str, field: Any) -> dict[str, Any]:
     }
 
 
-def _walk_group(root_type: Any, path: tuple[str, ...]) -> GraphQLObjectType | None:
-    """The group object type sitting at ``path`` under a root operation type."""
-    current: Any = root_type
-    for seg in path:
-        if current is None:
-            return None
-        field = current.fields.get(seg)
-        if field is None:
-            return None
-        current = unwrap(field.type)
-    return current if isinstance(current, GraphQLObjectType) else None
-
-
 def _domain_sdl(
     schema: GraphQLSchema, registry: DomainRegistry, path: tuple[str, ...]
 ) -> str | None:
@@ -91,46 +78,44 @@ def _domain_sdl(
     (``Query { shop { catalog { ... } } }``) while graphql-core auto-collects
     only the reachable types.
     """
-    from fastapi_mcp_neo.schema_builder import group_type_name
-
     queries, mutations = registry.subtree_fields(path)
     if not queries and not mutations:
         return None
 
-    def wrap(
-        root_type: Any, path: tuple[str, ...], *, mutation: bool
-    ) -> GraphQLObjectType | None:
-        group = _walk_group(root_type, path)
-        if group is None:
+    def wrap(root_type: GraphQLObjectType | None) -> GraphQLObjectType | None:
+        if root_type is None:
             return None
-        # Rebuild the ancestor chain with sibling-free wrappers that keep the
-        # real group names, so the fragment's field addresses match the schema.
-        current: GraphQLObjectType = group
-        for depth in range(len(path) - 1, 0, -1):
-            ancestors = path[:depth]
-            child_seg = path[depth]
-            wrapper = GraphQLObjectType(
-                name=group_type_name(ancestors, mutation=mutation),
-                fields={child_seg: GraphQLField(GraphQLNonNull(current))},
+        # Remember the real parent types and edge fields, then rebuild only
+        # the ancestor chain. Keep descriptions and the actual type names
+        # (group names may have been disambiguated in the full schema).
+        ancestors: list[tuple[GraphQLObjectType, str, GraphQLField]] = []
+        current = root_type
+        for segment in path:
+            field = current.fields.get(segment)
+            if field is None:
+                return None
+            child = unwrap(field.type)
+            if not isinstance(child, GraphQLObjectType):  # pragma: no cover - group invariant
+                return None
+            ancestors.append((current, segment, field))
+            current = child
+        for parent, segment, edge in reversed(ancestors):
+            current = GraphQLObjectType(
+                name=parent.name,
+                fields={
+                    segment: GraphQLField(GraphQLNonNull(current), description=edge.description)
+                },
             )
-            current = wrapper
         return current
 
-    sub_query_obj = wrap(schema.query_type, path, mutation=False)
-    if sub_query_obj is None:
-        return None
-    sub_query = GraphQLObjectType(
-        name="Query", fields={path[0]: GraphQLField(GraphQLNonNull(sub_query_obj))}
+    # A domain may have only writes even when the full schema has a Query
+    # root. The SDL is a discovery fragment, not a standalone executable schema.
+    return print_schema(
+        GraphQLSchema(
+            query=wrap(schema.query_type) if queries else None,
+            mutation=wrap(schema.mutation_type) if mutations else None,
+        )
     )
-    sub_mutation = None
-    if mutations and schema.mutation_type is not None:
-        sub_mutation_obj = wrap(schema.mutation_type, path, mutation=True)
-        if sub_mutation_obj is not None:
-            sub_mutation = GraphQLObjectType(
-                name="Mutation",
-                fields={path[0]: GraphQLField(GraphQLNonNull(sub_mutation_obj))},
-            )
-    return print_schema(GraphQLSchema(query=sub_query, mutation=sub_mutation))
 
 
 def register_progressive_tools(
@@ -153,12 +138,10 @@ def register_progressive_tools(
 
     @mcp.tool(annotations=READ_ONLY)
     def list_domains() -> dict[str, Any]:
-        """List the API's domains (derived from route tags) with operation counts.
+        """List the API's top-level domains with operation counts.
 
-        Domains form a tree: a tag ``"billing:invoice"`` yields the domain
-        ``billing`` with subdomain ``invoice``. Untagged routes are grouped by
-        their first path segment. Start here, then drill in with
-        ``list_queries(domain)`` using a domain path like ``"billing:invoice"``.
+        Domains may have nested groups. Use ``get_query_schema(domain)`` to
+        see the fields and full GraphQL layout of a top-level domain.
 
         Returns:
             dict with success/data: list of
@@ -308,8 +291,8 @@ def register_progressive_tools(
         Args:
             domain: Domain path from list_domains, e.g. ``"billing:invoice"``.
 
-        The fragment contains the domain's Query fields (and Mutation fields
-        when present) plus every type they reach — nothing else. Execution is
+        The fragment contains the domain's Query and/or Mutation fields
+        and every type they reach — nothing else. Execution is
         NOT restricted to the domain: graphql_query runs against the full
         schema, so fields from different domains may be combined.
 

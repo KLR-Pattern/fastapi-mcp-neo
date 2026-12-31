@@ -199,7 +199,8 @@ class TestKnowledgeBackendBaseline:
             ("GET", "/v1/principal/current"),
             ("GET", "/v1/post-hidden"),
         }
-        assert report.ready is False
+        assert report.ready is True
+        assert report.policy_excluded == report.skips
 
 
 class TestPolicyMetadata:

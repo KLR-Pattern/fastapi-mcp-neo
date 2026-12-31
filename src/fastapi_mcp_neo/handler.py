@@ -49,6 +49,7 @@ from fastapi_mcp_neo.scanner import (
     build_readiness_report,
 )
 from fastapi_mcp_neo.schema_builder import GQLMCPConfigError, SchemaBuilder
+from fastapi_mcp_neo.structure import StructureFolder
 from fastapi_mcp_neo.type_builder import TypeBuilder
 
 
@@ -79,6 +80,7 @@ class RouterGraphQLHandler:
         max_response_bytes: int | None = None,
         openapi_extra_filter: Callable[[Mapping[str, Any]], bool] | None = None,
         route_policy: RoutePolicyFn | None = None,
+        structure: Sequence[StructureFolder] | None = None,
     ) -> None:
         if max_depth is not None and max_depth < 1:
             raise ValueError("max_depth must be >= 1, or None to disable")
@@ -142,7 +144,7 @@ class RouterGraphQLHandler:
                 h.strip().lower() for h in passthrough_headers if h.strip()
             )
         self._types = TypeBuilder(custom_scalars=custom_scalars)
-        routes, skips = RouterScanner(
+        scanner = RouterScanner(
             app,
             include_tags=include_tags,
             exclude_tags=exclude_tags,
@@ -155,9 +157,15 @@ class RouterGraphQLHandler:
             exclude_deprecated=exclude_deprecated,
             openapi_extra_filter=openapi_extra_filter,
             route_policy=route_policy,
-        ).scan(self._types)
+            structure=structure,
+        )
+        routes, skips = scanner.scan(self._types)
         self._builder = SchemaBuilder(
-            routes, self._invoker, self._types, extra_headers=extra_headers
+            routes,
+            self._invoker,
+            self._types,
+            extra_headers=extra_headers,
+            folder_descriptions=scanner.folder_descriptions,
         )
         self._schema = self._builder.build()
         self._routes: list[RouteInfo] = routes

@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from fastapi_mcp_neo.invoker import ErrorMapper, ExtraHeaders
     from fastapi_mcp_neo.mcp.route_tools import NameFrom, ResultEnvelope
     from fastapi_mcp_neo.policy import RoutePolicyFn
+    from fastapi_mcp_neo.structure import StructureFolder
 
 # Default initialize-time guidance for tools mode (user-supplied
 # instructions win): measured agent behavior is to omit optional
@@ -321,6 +322,12 @@ class FastAPIMCP:
             default. Cannot be combined with ``openapi_extra_filter``
             (the narrow exposure-only predicate) — passing both raises
             ``GQLMCPConfigError``.
+        structure: Explicit folders and route whitelist for ``graphql`` and
+            ``progressive``. Replaces tag selection/layout and overrides
+            ``allow_mutation``, ``include_hidden`` and ``exclude_deprecated``
+            for listed routes. Cannot override exposure hooks or bridge
+            capability checks. Folder descriptions appear in the SDL.
+            Cannot be combined with ``include_tags`` or ``exclude_tags``.
     """
 
     def __init__(
@@ -358,7 +365,11 @@ class FastAPIMCP:
         result_envelope: ResultEnvelope = "data",
         openapi_extra_filter: Callable[[Mapping[str, Any]], bool] | None = None,
         route_policy: RoutePolicyFn | None = None,
+        structure: Sequence[StructureFolder] | None = None,
     ) -> None:
+        self._resolved_mode = self._resolve_mode(mode)
+        if structure is not None and self._resolved_mode == "tools":
+            raise GQLMCPConfigError("structure is only supported in graphql and progressive modes")
         if max_selection_depth is not None and max_selection_depth < 1:
             raise GQLMCPConfigError(
                 f"max_selection_depth must be >= 1, got {max_selection_depth}"
@@ -420,8 +431,8 @@ class FastAPIMCP:
             max_response_bytes=max_response_bytes,
             openapi_extra_filter=openapi_extra_filter,
             route_policy=route_policy,
+            structure=structure,
         )
-        self._resolved_mode = self._resolve_mode(mode)
         route_count = len(self._handler.routes)
         if (
             self._resolved_mode == "graphql"
@@ -456,7 +467,12 @@ class FastAPIMCP:
                     "dependency (Security(...) or Depends(HTTPBearer()...)), the same "
                     "signal OpenAPI's security: field uses."
                 )
-        self._mcp = self._build_mcp(name, allow_mutation, auth, instructions)
+        effective_mutation = (
+            self._handler.schema.mutation_type is not None
+            if structure is not None
+            else allow_mutation
+        )
+        self._mcp = self._build_mcp(name, effective_mutation, auth, instructions)
 
     def _resolve_mode(
         self,
