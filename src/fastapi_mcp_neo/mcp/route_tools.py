@@ -292,7 +292,7 @@ def _register_field_tool(
     incomplete_default = needs_selection and not complete
     fields_required = requires_fields or incomplete_default
 
-    async def run(payload: dict[str, Any], *, fields: str | None = None) -> dict[str, Any]:
+    async def run(payload: dict[str, Any], *, fields: str | None = None) -> Any:
         from fastmcp.exceptions import ToolError
 
         # _UNSET = omitted (route default applies); an explicit null is a
