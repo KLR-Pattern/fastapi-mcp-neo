@@ -27,7 +27,12 @@ from opentelemetry import trace
 
 from fastapi_mcp_neo.depth_guard import parse_guarded
 from fastapi_mcp_neo.form_codec import FormCodec
-from fastapi_mcp_neo.invoker import ExtraHeaders, InvocationContext, RouteInvoker
+from fastapi_mcp_neo.invoker import (
+    ErrorMapper,
+    ExtraHeaders,
+    InvocationContext,
+    RouteInvoker,
+)
 from fastapi_mcp_neo.recursive_expand import (
     expand_recursive_chains,
     recursive_edges,
@@ -68,6 +73,9 @@ class RouterGraphQLHandler:
         custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
         form_codec: FormCodec | None = None,
         response_codec: ResponseCodec | None = None,
+        error_mapper: ErrorMapper | None = None,
+        max_error_body_bytes: int | None = 500,
+        max_response_bytes: int | None = None,
     ) -> None:
         if max_depth is not None and max_depth < 1:
             raise ValueError("max_depth must be >= 1, or None to disable")
@@ -75,6 +83,8 @@ class RouterGraphQLHandler:
             raise ValueError("document_cache_size must be >= 0, or 0 to disable")
         if extra_headers is not None and not callable(extra_headers):
             raise TypeError("extra_headers must be a callable (HeaderContext) -> headers")
+        if error_mapper is not None and not callable(error_mapper):
+            raise TypeError("error_mapper must be callable (RouteError) -> MappedError | None")
         self._invoker = RouteInvoker(
             app,
             timeout=request_timeout,
@@ -82,6 +92,9 @@ class RouterGraphQLHandler:
             custom_scalars=custom_scalars,
             form_codec=form_codec,
             response_codec=response_codec,
+            error_mapper=error_mapper,
+            max_error_body_bytes=max_error_body_bytes,
+            max_response_bytes=max_response_bytes,
         )
         self._max_depth = max_depth
         self._form_codec = form_codec
@@ -196,6 +209,11 @@ class RouterGraphQLHandler:
     def extra_headers(self) -> ExtraHeaders | None:
         """The server-side header hook (``None``: none). See ``HeaderContext``."""
         return self._extra_headers
+
+    @property
+    def error_mapper(self) -> ErrorMapper | None:
+        """The route-error mapping hook (``None``: default mapping)."""
+        return self._invoker.error_mapper
 
     @property
     def passthrough_headers(self) -> tuple[str, ...]:

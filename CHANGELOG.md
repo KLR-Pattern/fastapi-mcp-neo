@@ -1,3 +1,33 @@
+## Unreleased
+
+### Added
+
+- **MCP-native error semantics, configurable result envelope and response
+  size limit (#17).** `FastAPIMCP(..., error_mapper=hook)` /
+  `RouterGraphQLHandler(..., error_mapper=hook)` takes
+  `(RouteError) -> MappedError | None` (sync or async): the default mapping
+  keeps today's `METHOD /path -> status: body` field error with
+  `code=HTTP_<status>` + `http_status`, now including 3xx responses (they
+  used to fall through the 2xx decoder); timeouts are `TIMEOUT` (504),
+  transport failures `TRANSPORT_ERROR`, and form/response-codec errors and
+  pre-dispatch failures reach the mapper with their own code/details.
+  `RouteError` carries the route, code, status, decoded/sanitized body,
+  headers and prior details; a raising or malformed mapper fails that field
+  only (`ERROR_MAPPER_FAILED`). `max_error_body_bytes` (default 500,
+  `None` unlimited) replaces the hard-coded 500-char truncation.
+  `max_response_bytes` caps any route response body while streaming —
+  declared `content-length` over the cap fails before reading, a streamed
+  body fails as soon as it crosses the cap — surfacing
+  `RESPONSE_TOO_LARGE` + `limit` and never partial content.
+  `errors_as_tool_error=True` makes `graphql`/`progressive` MCP tools raise
+  fastmcp's `ToolError` on validation or field errors (`isError=true`)
+  instead of returning the success envelope; the default stays compatible.
+  `result_envelope="data" | "direct" | callable` (tools mode) replaces the
+  unconditional `{"data": ...}` wrapper: `"direct"` returns the route
+  payload itself in structured content and advertises the payload's object
+  schema when it is an object type, a callable `(RouteInfo, payload) -> out`
+  wraps it as the deployment chooses (no output schema advertised).
+
 # Changelog
 
 ## 0.20.0 (2026-12-31)

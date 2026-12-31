@@ -11,8 +11,11 @@ from fastapi_mcp_neo.form_codec import (
 )
 from fastapi_mcp_neo.handler import GQLMCPConfigError, RouterGraphQLHandler
 from fastapi_mcp_neo.invoker import (
+    ErrorMapper,
     ExtraHeaders,
     HeaderContext,
+    MappedError,
+    RouteError,
     RouteInvoker,
     filter_passthrough_headers,
 )
@@ -57,6 +60,9 @@ __all__ = [
     "filter_passthrough_headers",
     "HeaderContext",
     "ExtraHeaders",
+    "RouteError",
+    "MappedError",
+    "ErrorMapper",
     "FormCodec",
     "FormCodecError",
     "form_models",

@@ -139,6 +139,7 @@ def register_progressive_tools(
     registry: DomainRegistry,
     *,
     allow_mutation: bool,
+    errors_as_tool_error: bool = False,
 ) -> None:
     """Register the 4-layer progressive disclosure toolset on a FastMCP."""
 
@@ -334,7 +335,12 @@ def register_progressive_tools(
             "graphql_query (other domains' fields may be combined too).",
         )
 
-    register_executor_tools(mcp, handler, allow_mutation=allow_mutation)
+    register_executor_tools(
+        mcp,
+        handler,
+        allow_mutation=allow_mutation,
+        errors_as_tool_error=errors_as_tool_error,
+    )
 
 
 def _unknown_domain(domain: str, registry: DomainRegistry) -> dict[str, Any]:

@@ -27,8 +27,8 @@ PROGRESSIVE_THRESHOLD = 25
 TOOLS_THRESHOLD = 50
 
 if TYPE_CHECKING:
-    from fastapi_mcp_neo.invoker import ExtraHeaders
-    from fastapi_mcp_neo.mcp.route_tools import NameFrom
+    from fastapi_mcp_neo.invoker import ErrorMapper, ExtraHeaders
+    from fastapi_mcp_neo.mcp.route_tools import NameFrom, ResultEnvelope
 
 # Default initialize-time guidance for tools mode (user-supplied
 # instructions win): measured agent behavior is to omit optional
@@ -252,6 +252,47 @@ class FastAPIMCP:
             ``Response`` as a status/media envelope). Independently of the
             codec, a route whose answer does not match its declaration is an
             error naming both — never a mangled value.
+        error_mapper: Application error policy for failed route calls,
+            ``(RouteError) -> MappedError | None`` (sync or async). The
+            default turns a non-2xx (now including 3xx) response into a
+            GraphQL field error ``METHOD /path -> status: body`` with
+            ``code=HTTP_<status>`` and ``http_status``; timeouts become
+            ``TIMEOUT`` (504) and transport failures ``TRANSPORT_ERROR``.
+            Returning ``None`` keeps that default; returning ``MappedError``
+            replaces the message/code and extends the structured extensions
+            (e.g. map a REST payload into domain error codes). ``RouteError``
+            carries the route, code, status, decoded body, headers and any
+            details the bridge already attached — including form/response
+            codec errors.
+        max_error_body_bytes: Visible truncation of a REST error body in the
+            default error message, in UTF-8 bytes (default 500; ``None``
+            keeps the full body; 0 leaves only the ellipsis). The default
+            500-char behavior is unchanged for ASCII bodies. Server 500
+            text/plain tracebacks are sanitized to the generic line before
+            truncation and never reach the agent.
+        max_response_bytes: Hard cap on a route response body, in bytes
+            (default ``None``: unlimited). Enforced while reading the body —
+            a declared ``content-length`` over the cap fails before reading
+            anything, and a streamed body fails as soon as it crosses the
+            cap, so the full oversized payload is never buffered or returned.
+            The field error carries ``code=RESPONSE_TOO_LARGE`` and
+            ``limit`` (no partial content). Applies to every route response
+            (JSON, codec-decoded, and error bodies alike).
+        errors_as_tool_error: ``graphql`` / ``progressive`` modes — when
+            True, any GraphQL error (validation or field-level) is raised as
+            fastmcp's ``ToolError`` so the MCP call returns
+            ``isError=true`` instead of a successful tool result carrying an
+            ``errors`` list. Default False preserves the JSON error/success
+            envelope. In ``tools`` mode errors always ride isError.
+        result_envelope: ``tools`` mode — what each route tool returns on
+            success: ``"data"`` (default, ``{"data": payload}``),
+            ``"direct"`` (the route payload itself, so consumers see the
+            REST-shaped object without unwrapping), or a callable
+            ``(RouteInfo, payload) -> output`` (sync or async). ``"direct"``
+            advertises the field's own JSON schema as ``outputSchema`` when
+            it is an object type (otherwise no output schema); a callable
+            envelope advertises none. Ignored in ``graphql`` /
+            ``progressive`` modes.
     """
 
     def __init__(
@@ -282,11 +323,23 @@ class FastAPIMCP:
         fastmcp_factory: Callable[..., Any] | None = None,
         form_codec: FormCodec | None = None,
         response_codec: ResponseCodec | None = None,
+        error_mapper: "ErrorMapper | None" = None,
+        max_error_body_bytes: int | None = 500,
+        max_response_bytes: int | None = None,
+        errors_as_tool_error: bool = False,
+        result_envelope: "ResultEnvelope" = "data",
     ) -> None:
         if max_selection_depth is not None and max_selection_depth < 1:
             raise GQLMCPConfigError(
                 f"max_selection_depth must be >= 1, got {max_selection_depth}"
             )
+        if result_envelope not in ("data", "direct") and not callable(result_envelope):
+            raise GQLMCPConfigError(
+                f"unknown result_envelope {result_envelope!r}: expected 'data', "
+                "'direct' or a callable (RouteInfo, payload) -> output"
+            )
+        self._errors_as_tool_error = errors_as_tool_error
+        self._result_envelope = result_envelope
         if selective_auth and auth is None:
             raise GQLMCPConfigError(
                 "selective_auth requires auth=... — there is no provider to issue "
@@ -332,6 +385,9 @@ class FastAPIMCP:
             custom_scalars=custom_scalars,
             form_codec=form_codec,
             response_codec=response_codec,
+            error_mapper=error_mapper,
+            max_error_body_bytes=max_error_body_bytes,
+            max_response_bytes=max_response_bytes,
         )
         self._resolved_mode = self._resolve_mode(mode)
         route_count = len(self._handler.routes)
@@ -438,15 +494,25 @@ class FastAPIMCP:
                 allow_mutation=allow_mutation,
                 plan=plan,
                 max_selection_depth=self._max_selection_depth,
+                result_envelope=self._result_envelope,
             )
         elif self._resolved_mode == "progressive":
             from fastapi_mcp_neo.mcp.progressive_tools import register_progressive_tools
 
             register_progressive_tools(
-                mcp, self._handler, self._domains, allow_mutation=allow_mutation
+                mcp,
+                self._handler,
+                self._domains,
+                allow_mutation=allow_mutation,
+                errors_as_tool_error=self._errors_as_tool_error,
             )
         else:
-            register_graphql_tools(mcp, self._handler, allow_mutation=allow_mutation)
+            register_graphql_tools(
+                mcp,
+                self._handler,
+                allow_mutation=allow_mutation,
+                errors_as_tool_error=self._errors_as_tool_error,
+            )
         return mcp
 
     @property

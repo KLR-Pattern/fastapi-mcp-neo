@@ -36,3 +36,14 @@ def create_error_response(
     if hint:
         payload["hint"] = hint
     return payload
+
+
+def render_graphql_error(error: dict[str, Any]) -> str:
+    """One GraphQL error as the agent reads it over MCP: the message,
+    prefixed with its code when the bridge attached one (``[HTTP_422] …``,
+    ``[INVALID_BASE64] …``) — graphql mode has the extensions, MCP tool
+    errors only have text, and the code is the part an agent can branch on."""
+    message = str(error.get("message", error))
+    extensions = error.get("extensions") or {}
+    code = extensions.get("code")
+    return f"[{code}] {message}" if code else message

@@ -40,6 +40,7 @@ from graphql import (
 )
 
 from fastapi_mcp_neo.handler import GQLMCPConfigError, RouterGraphQLHandler
+from fastapi_mcp_neo.mcp.errors import render_graphql_error as _render_error
 from fastapi_mcp_neo.mcp.tools import DESTRUCTIVE, READ_ONLY, per_call_passthrough_headers
 
 if TYPE_CHECKING:
@@ -261,12 +262,14 @@ def _register_field_tool(
     mcp: Any,
     handler: RouterGraphQLHandler,
     *,
+    route: "RouteInfo",
     domain_path: tuple[str, ...],
     field: Any,
     field_name: str,
     is_mutation: bool,
     max_depth: int,
     tool_name: str | None = None,
+    result_envelope: ResultEnvelope = "data",
 ) -> None:
     from fastmcp.tools import FunctionTool
 
@@ -345,6 +348,15 @@ def _register_field_tool(
         for seg in domain_path:
             data = (data or {}).get(seg, {})
         data = (data or {}).get(field_name)
+        if result_envelope == "direct":
+            return data
+        if callable(result_envelope):
+            import inspect
+
+            out = result_envelope(route, data)
+            if inspect.isawaitable(out):
+                out = await out
+            return out
         return {"data": data}
 
     # A real route param named `fields` (sparse-fieldsets convention)
@@ -383,16 +395,27 @@ def _register_field_tool(
     )
     description = "\n\n".join(parts)
 
-    # MCP spec: output schemas must be object types — wrap the field's type
-    # in the {"data": ...} envelope every route tool returns on success.
+    # MCP spec: output schemas must be object types — the default "data"
+    # envelope wraps the field's type in {"data": ...}. "direct" advertises
+    # the field's own schema only when it is an object (a scalar/list payload
+    # cannot be described by an MCP output schema); a callable envelope's
+    # shape is unknown, so no output schema is advertised.
     data_schema = _json_schema(field.type, max_depth=max_depth)
-    if not is_non_null_type(field.type):
-        data_schema = _null_union(data_schema)
-    output_schema = {
-        "type": "object",
-        "properties": {"data": data_schema},
-        "required": ["data"],
-    }
+    if result_envelope == "data":
+        payload_schema = data_schema
+        if not is_non_null_type(field.type):
+            payload_schema = _null_union(payload_schema)
+        output_schema: dict[str, Any] | None = {
+            "type": "object",
+            "properties": {"data": payload_schema},
+            "required": ["data"],
+        }
+    elif result_envelope == "direct":
+        # MCP output schemas are object-typed; advertise the payload's shape
+        # only when it is an object (a scalar/list payload gets no schema).
+        output_schema = data_schema if data_schema.get("type") == "object" else None
+    else:
+        output_schema = None
     # The GraphQL-derived input schema (InputObjectType args keep their
     # field-level properties and requiredness; the projection arg rides
     # along) — passed to DIRECT FunctionTool construction, so there is no
@@ -437,17 +460,6 @@ def _register_field_tool(
         output_schema=output_schema,
     )
     mcp.add_tool(tool)
-
-
-def _render_error(error: dict[str, Any]) -> str:
-    """One GraphQL error as the agent reads it in tools mode: the message,
-    prefixed with its code when the bridge attached one (``[HTTP_422] …``,
-    ``[INVALID_BASE64] …``) — graphql mode has the extensions, tools mode
-    only has text, and the code is the part an agent can branch on."""
-    message = str(error.get("message", error))
-    extensions = error.get("extensions") or {}
-    code = extensions.get("code")
-    return f"[{code}] {message}" if code else message
 
 
 def _sdl_type(t: GraphQLType) -> str:
@@ -552,6 +564,14 @@ def _resolve_tool_names(
 #: ``(RouteInfo) -> base tool name``: the first rung of the collision ladder.
 ToolNameStrategy = Callable[["RouteInfo"], str]
 
+#: tools-mode success envelope: ``"data"`` (default; ``{"data": payload}``),
+#: ``"direct"`` (the route payload itself), or a callable
+#: ``(RouteInfo, payload) -> output`` (sync or async).
+ResultEnvelope = (
+    Literal["data", "direct"]
+    | Callable[["RouteInfo", Any], Any]
+)
+
 #: ``"function"`` (endpoint name, default) | ``"operation_id"`` (OpenAPI
 #: operationId, function name when absent) | a callable over ``RouteInfo``.
 NameFrom = Literal["function", "operation_id"] | ToolNameStrategy
@@ -649,6 +669,7 @@ def register_route_tools(
     allow_mutation: bool = False,
     plan: ToolPlan | None = None,
     max_selection_depth: int | None = None,
+    result_envelope: ResultEnvelope = "data",
 ) -> int:
     """Register one tool per route — the whole toolset of tools mode.
 
@@ -663,11 +684,13 @@ def register_route_tools(
         _register_field_tool(
             mcp,
             handler,
+            route=route,
             domain_path=domain_path,
             field=field,
             field_name=route.field_name,
             is_mutation=route.is_mutation,
             max_depth=_selection_budget(handler, domain_path, max_selection_depth),
             tool_name=tool_name,
+            result_envelope=result_envelope,
         )
     return len(plan)

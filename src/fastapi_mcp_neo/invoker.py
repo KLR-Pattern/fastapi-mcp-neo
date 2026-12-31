@@ -13,7 +13,7 @@ import inspect
 import logging
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from datetime import time as dt_time
 from decimal import Decimal
@@ -25,7 +25,7 @@ from uuid import UUID
 
 from asgi_lifespan import LifespanManager
 from graphql import GraphQLError, GraphQLScalarType
-from httpx import ASGITransport, AsyncClient, Response
+from httpx import ASGITransport, AsyncClient, HTTPError, Response
 from opentelemetry import trace
 
 from fastapi_mcp_neo.form_codec import FormCodec, FormCodecError
@@ -63,6 +63,67 @@ _PROTECTED_HEADERS = frozenset({"content-type", "accept"})
 
 class GQLMCPRuntimeError(RuntimeError):
     """Raised when the invoker is used outside its lifecycle."""
+
+
+@dataclass(frozen=True)
+class RouteError:
+    """One failed route call, handed to the ``error_mapper`` hook.
+
+    ``status`` is the HTTP response status when a response exists (a 504 is
+    reported for a timeout, ``None`` for transport failures and pre-dispatch
+    errors such as a form-codec rejection). ``body`` is the decoded JSON body
+    (or the text) when there was a response; it is already sanitized/truncated
+    the same way the default message is. ``details`` carries the structured
+    extras the bridge already attached (e.g. a codec error's fields);
+    ``code``/``status`` are kept separate so the mapper sees them explicitly.
+    """
+
+    route: RouteInfo
+    code: str
+    message: str
+    status: int | None = None
+    body: Any = None
+    headers: Mapping[str, str] = field(default_factory=dict)
+    details: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class MappedError:
+    """What an ``error_mapper`` returns: the GraphQL field error's message,
+    code and extra extensions. ``None`` from the mapper keeps the bridge's
+    default mapping."""
+
+    message: str
+    code: str
+    details: Mapping[str, Any] = field(default_factory=dict)
+
+
+#: ``(RouteError) -> MappedError | None`` (sync or async): the application's
+#: error policy. ``None`` keeps the bridge's default mapping; returning a
+#: ``MappedError`` replaces the message/code and extends the extensions.
+ErrorMapper = Callable[
+    [RouteError], MappedError | None | Awaitable[MappedError | None]
+]
+
+
+def _truncate_text(text: str, limit: int | None) -> str:
+    """Visible truncation at ``limit`` UTF-8 bytes (``None``: unlimited)."""
+    if limit is None:
+        return text
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit:
+        return text
+    return encoded[:limit].decode("utf-8", errors="ignore") + "…"
+
+
+class _ResponseTooLarge(Exception):
+    """Internal signal: a response body crossed ``max_response_bytes``."""
+
+    def __init__(self, limit: int, status: int, headers: Mapping[str, str]) -> None:
+        super().__init__(f"response exceeds {limit} bytes")
+        self.limit = limit
+        self.status = status
+        self.headers = {str(k).lower(): v for k, v in headers.items()}
 
 
 @dataclass(frozen=True)
@@ -403,6 +464,9 @@ class RouteInvoker:
         custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
         form_codec: FormCodec | None = None,
         response_codec: ResponseCodec | None = None,
+        error_mapper: ErrorMapper | None = None,
+        max_error_body_bytes: int | None = _MAX_ERROR_BODY,
+        max_response_bytes: int | None = None,
     ) -> None:
         self._app = app
         self._timeout = timeout
@@ -412,6 +476,15 @@ class RouteInvoker:
         self._custom_scalars = dict(custom_scalars or {})
         self._form_codec = form_codec
         self._response_codec = response_codec
+        if error_mapper is not None and not callable(error_mapper):
+            raise TypeError("error_mapper must be callable (RouteError) -> MappedError | None")
+        self._error_mapper = error_mapper
+        if max_error_body_bytes is not None and max_error_body_bytes < 0:
+            raise ValueError("max_error_body_bytes must be >= 0, or None to disable truncation")
+        self._max_error_body_bytes = max_error_body_bytes
+        if max_response_bytes is not None and max_response_bytes < 1:
+            raise ValueError("max_response_bytes must be >= 1, or None to disable the cap")
+        self._max_response_bytes = max_response_bytes
         if max_concurrency is not None and max_concurrency < 1:
             raise ValueError("max_concurrency must be >= 1, or None to disable")
         self._max_concurrency = max_concurrency
@@ -441,6 +514,18 @@ class RouteInvoker:
     @property
     def max_concurrency(self) -> int | None:
         return self._max_concurrency
+
+    @property
+    def error_mapper(self) -> ErrorMapper | None:
+        return self._error_mapper
+
+    @property
+    def max_error_body_bytes(self) -> int | None:
+        return self._max_error_body_bytes
+
+    @property
+    def max_response_bytes(self) -> int | None:
+        return self._max_response_bytes
 
     def disable_lifespan_management(self) -> None:
         """Stop managing the app lifespan (when the host server runs it)."""
@@ -505,13 +590,16 @@ class RouteInvoker:
 
         # Credentials ride exclusively in per-call headers (single identity
         # source: the caller). There is no server-side provider to merge.
-        plan = build_request(
-            route,
-            kwargs,
-            {str(k): str(v) for k, v in extra_headers.items()} if extra_headers else None,
-            custom_scalars=self._custom_scalars,
-            form_codec=self._form_codec,
-        )
+        try:
+            plan = build_request(
+                route,
+                kwargs,
+                {str(k): str(v) for k, v in extra_headers.items()} if extra_headers else None,
+                custom_scalars=self._custom_scalars,
+                form_codec=self._form_codec,
+            )
+        except GraphQLError as exc:
+            raise await self._map_graphql_error(route, exc) from exc
         _inject_trace_context(plan.headers)
         # Sibling GraphQL fields resolve concurrently, so one wide query is a
         # fan-out of route calls. The semaphore bounds that fan-out; it is
@@ -521,28 +609,14 @@ class RouteInvoker:
 
         async def call() -> Response:
             if self._semaphore is None:
-                return await client.request(
-                    plan.method,
-                    plan.path,
-                    params=list(plan.params),
-                    json=plan.json_body,
-                    content=plan.content,
-                    headers=plan.headers,
-                )
+                return await self._send(client, plan)
             async with self._semaphore:
                 waited_ms = (time.monotonic() - _t_queue) * 1000
                 if waited_ms >= 1.0:  # only when it actually queued
                     trace.get_current_span().add_event(
                         "route.queue", {"wait_ms": round(waited_ms, 2)}
                     )
-                return await client.request(
-                    plan.method,
-                    plan.path,
-                    params=list(plan.params),
-                    json=plan.json_body,
-                    content=plan.content,
-                    headers=plan.headers,
-                )
+                return await self._send(client, plan)
 
         # ASGITransport does NOT enforce httpx timeouts (in-process calls
         # bypass httpcore) — asyncio.wait_for is the actual enforcement.
@@ -552,9 +626,35 @@ class RouteInvoker:
             trace.get_current_span().add_event(
                 "route.timeout", {"path": route.path, "timeout_s": self._timeout}
             )
-            raise GraphQLError(
-                f"{route.method} {route.path} timed out after {self._timeout}s",
-                extensions={"code": "TIMEOUT", "http_status": 504},
+            raise await self._bridge_error(
+                RouteError(
+                    route=route,
+                    code="TIMEOUT",
+                    message=f"{route.method} {route.path} timed out after {self._timeout}s",
+                    status=504,
+                )
+            ) from exc
+        except _ResponseTooLarge as exc:
+            raise await self._bridge_error(
+                RouteError(
+                    route=route,
+                    code="RESPONSE_TOO_LARGE",
+                    message=(
+                        f"{route.method} {route.path} -> response exceeds "
+                        f"max_response_bytes ({exc.limit} bytes)"
+                    ),
+                    status=exc.status,
+                    headers=exc.headers,
+                    details={"limit": exc.limit},
+                )
+            ) from exc
+        except HTTPError as exc:
+            raise await self._bridge_error(
+                RouteError(
+                    route=route,
+                    code="TRANSPORT_ERROR",
+                    message=f"{route.method} {route.path} -> transport error: {exc}",
+                )
             ) from exc
         if response.status_code >= 500:
             # The exception behind this 500 was swallowed by the in-process
@@ -567,8 +667,10 @@ class RouteInvoker:
                 route.path,
                 response.status_code,
             )
-        if response.status_code >= 400:
-            raise _http_error(route, response)
+        if response.status_code >= 300:
+            raise await self._bridge_error(
+                self._http_error_context(route, response)
+            )
         if route.output.kind is OutputKind.VOID:
             # "No response body" is the DECLARED contract (-> None / 204): the
             # field is a Boolean success flag and whatever body a route
@@ -581,15 +683,129 @@ class RouteInvoker:
             try:
                 return self._response_codec.decode(route, response)
             except ResponseCodecError as exc:
-                raise GraphQLError(
-                    f"{route.method} {route.path}: {exc}",
-                    extensions={
-                        "code": exc.code,
-                        "http_status": response.status_code,
-                        **exc.details,
-                    },
+                raise await self._bridge_error(
+                    RouteError(
+                        route=route,
+                        code=exc.code,
+                        message=f"{route.method} {route.path}: {exc}",
+                        status=response.status_code,
+                        headers={str(k).lower(): v for k, v in response.headers.items()},
+                        details=exc.details,
+                    )
                 ) from exc
-        return _decode_body(route, response)
+        try:
+            return _decode_body(route, response)
+        except GraphQLError as exc:
+            raise await self._map_graphql_error(route, exc) from exc
+
+    async def _send(self, client: AsyncClient, plan: RequestPlan) -> Response:
+        """One HTTP call, streaming the body so ``max_response_bytes`` is
+        enforced while reading (a body already over the cap is never fully
+        buffered)."""
+        limit = self._max_response_bytes
+        async with client.stream(
+            plan.method,
+            plan.path,
+            params=list(plan.params),
+            json=plan.json_body,
+            content=plan.content,
+            headers=plan.headers,
+        ) as response:
+            headers = {str(k).lower(): v for k, v in response.headers.items()}
+            if limit is None:
+                await response.aread()
+                return response
+            declared = headers.get("content-length")
+            if declared is not None and declared.isdigit() and int(declared) > limit:
+                raise _ResponseTooLarge(limit, response.status_code, headers)
+            chunks = bytearray()
+            async for chunk in response.aiter_bytes():
+                chunks.extend(chunk)
+                if len(chunks) > limit:
+                    raise _ResponseTooLarge(limit, response.status_code, headers)
+            return Response(
+                response.status_code,
+                headers=response.headers,
+                content=bytes(chunks),
+                request=response.request,
+                extensions=response.extensions,
+            )
+
+    def _http_error_context(self, route: RouteInfo, response: Response) -> RouteError:
+        """The default non-2xx error context: JSON body when the route sent
+        JSON (safely sanitized 500s), text otherwise, visibly truncated at
+        ``max_error_body_bytes``."""
+        content_type = response.headers.get("content-type", "")
+        body: Any = response.text
+        if "application/json" in content_type:
+            try:
+                body = response.json()
+            except ValueError:
+                body = response.text
+        rendered = str(body)
+        if response.status_code >= 500 and "text/plain" in content_type:
+            # debug=True servers answer 500 with an HTML/text traceback page
+            # (network-parity); the trace must never reach the agent though —
+            # reduce it to the generic line the non-debug server sends.
+            rendered = "Internal Server Error"
+            body = rendered
+        rendered = _truncate_text(rendered, self._max_error_body_bytes)
+        return RouteError(
+            route=route,
+            code=f"HTTP_{response.status_code}",
+            message=f"{route.method} {route.path} -> {response.status_code}: {rendered}",
+            status=response.status_code,
+            body=body,
+            headers={str(k).lower(): v for k, v in response.headers.items()},
+        )
+
+    async def _map_graphql_error(self, route: RouteInfo, exc: GraphQLError) -> GraphQLError:
+        """Re-map a bridge-raised GraphQLError through ``error_mapper``."""
+        extensions = dict(exc.extensions or {})
+        code = str(extensions.pop("code", "INTERNAL_ERROR"))
+        status = extensions.pop("http_status", None)
+        return await self._bridge_error(
+            RouteError(
+                route=route,
+                code=code,
+                message=exc.message,
+                status=status if isinstance(status, int) else None,
+                details=extensions,
+            )
+        )
+
+    async def _bridge_error(self, err: RouteError) -> GraphQLError:
+        """Apply the deployment's ``error_mapper`` (if any) to one route
+        failure and produce the GraphQL error graphql-core will surface."""
+        mapped: MappedError | None = None
+        if self._error_mapper is not None:
+            try:
+                result = self._error_mapper(err)
+                if inspect.isawaitable(result):
+                    result = await result
+            except Exception as exc:
+                return GraphQLError(
+                    f"error_mapper failed for {err.route.method} {err.route.path}: {exc}",
+                    extensions={"code": "ERROR_MAPPER_FAILED"},
+                )
+            if result is not None:
+                if not isinstance(result, MappedError):
+                    return GraphQLError(
+                        f"error_mapper for {err.route.method} {err.route.path} returned "
+                        f"{type(result).__name__}, expected MappedError or None",
+                        extensions={"code": "ERROR_MAPPER_FAILED"},
+                    )
+                mapped = result
+        message = mapped.message if mapped is not None else err.message
+        code = mapped.code if mapped is not None else err.code
+        details = dict(err.details)
+        if mapped is not None:
+            details.update(mapped.details)
+        extensions: dict[str, Any] = {"code": code}
+        if err.status is not None:
+            extensions["http_status"] = err.status
+        extensions.update(details)
+        return GraphQLError(message, extensions=extensions)
 
 
 def _declared_name(route: RouteInfo) -> str:
@@ -638,28 +854,5 @@ def _decode_body(route: RouteInfo, response: Response) -> Any:
             "http_status": response.status_code,
             "declared": _declared_name(route),
             "content_type": base or None,
-        },
-    )
-
-
-def _http_error(route: RouteInfo, response: Response) -> GraphQLError:
-    body: Any = response.text
-    if "application/json" in response.headers.get("content-type", ""):
-        body = response.json()
-    rendered = str(body)
-    if response.status_code >= 500 and "text/plain" in response.headers.get(
-        "content-type", ""
-    ):
-        # debug=True servers answer 500 with an HTML/text traceback page
-        # (network-parity); the trace must never reach the agent though —
-        # reduce it to the generic line the non-debug server sends.
-        rendered = "Internal Server Error"
-    if len(rendered) > _MAX_ERROR_BODY:
-        rendered = rendered[:_MAX_ERROR_BODY] + "…"
-    return GraphQLError(
-        f"{route.method} {route.path} -> {response.status_code}: {rendered}",
-        extensions={
-            "code": f"HTTP_{response.status_code}",
-            "http_status": response.status_code,
         },
     )

@@ -17,6 +17,7 @@ from fastapi_mcp_neo.mcp.errors import (
     GQLMCPErrors,
     create_error_response,
     create_success_response,
+    render_graphql_error,
 )
 
 if TYPE_CHECKING:
@@ -36,9 +37,19 @@ DESTRUCTIVE = ToolAnnotations(destructive_hint=True)
 
 
 def register_executor_tools(
-    mcp: FastMCP, handler: RouterGraphQLHandler, *, allow_mutation: bool
+    mcp: FastMCP,
+    handler: RouterGraphQLHandler,
+    *,
+    allow_mutation: bool,
+    errors_as_tool_error: bool = False,
 ) -> None:
-    """Register graphql_query (+ graphql_mutation) on a FastMCP."""
+    """Register graphql_query (+ graphql_mutation) on a FastMCP.
+
+    ``errors_as_tool_error``: when True, any GraphQL error list (validation
+    or field-level) raises fastmcp's ``ToolError`` so the MCP result carries
+    ``isError=true``; the default keeps the JSON error envelope inside a
+    successful tool result (backward compatible).
+    """
 
     @mcp.tool(annotations=READ_ONLY)
     async def graphql_query(query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -60,7 +71,13 @@ def register_executor_tools(
               plus ``errors`` when fields failed), or
             - success: False and error/error_type for invalid queries.
         """
-        return await _execute(handler, query, variables, mutation=False)
+        return await _execute(
+            handler,
+            query,
+            variables,
+            mutation=False,
+            errors_as_tool_error=errors_as_tool_error,
+        )
 
     if allow_mutation:
 
@@ -78,11 +95,21 @@ def register_executor_tools(
             Returns:
                 Same envelope as graphql_query.
             """
-            return await _execute(handler, mutation, variables, mutation=True)
+            return await _execute(
+                handler,
+                mutation,
+                variables,
+                mutation=True,
+                errors_as_tool_error=errors_as_tool_error,
+            )
 
 
 def register_graphql_tools(
-    mcp: FastMCP, handler: RouterGraphQLHandler, *, allow_mutation: bool
+    mcp: FastMCP,
+    handler: RouterGraphQLHandler,
+    *,
+    allow_mutation: bool,
+    errors_as_tool_error: bool = False,
 ) -> None:
     """Register get_schema + executor tools — graphql mode, one-shot SDL discovery."""
 
@@ -110,7 +137,12 @@ def register_graphql_tools(
         except Exception as e:  # pragma: no cover - defensive
             return create_error_response(str(e), GQLMCPErrors.INTERNAL_ERROR)
 
-    register_executor_tools(mcp, handler, allow_mutation=allow_mutation)
+    register_executor_tools(
+        mcp,
+        handler,
+        allow_mutation=allow_mutation,
+        errors_as_tool_error=errors_as_tool_error,
+    )
 
 
 def _document_matches(document: str, *, mutation: bool) -> bool:
@@ -151,12 +183,20 @@ async def _execute(
     variables: dict[str, Any] | None,
     *,
     mutation: bool,
+    errors_as_tool_error: bool = False,
 ) -> dict[str, Any]:
+    from fastmcp.exceptions import ToolError
+
     if not _document_matches(document, mutation=mutation):
-        return create_error_response(
+        message = (
             f"graphql_query only accepts query documents; "
             f"{'queries' if mutation else 'mutations'} must go through "
-            f"{'graphql_query' if mutation else 'graphql_mutation'}",
+            f"{'graphql_query' if mutation else 'graphql_mutation'}"
+        )
+        if errors_as_tool_error:
+            raise ToolError(message)
+        return create_error_response(
+            message,
             GQLMCPErrors.MUTATION_DISABLED if not mutation
             else GQLMCPErrors.INVALID_QUERY,
             hint="Send the document to the matching tool.",
@@ -165,9 +205,15 @@ async def _execute(
         per_call = per_call_passthrough_headers(handler.passthrough_headers)
         result = await handler.execute(document, variables=variables, headers=per_call)
     except Exception as e:  # pragma: no cover - defensive
+        if errors_as_tool_error:
+            raise ToolError(str(e)) from e
         return create_error_response(str(e), GQLMCPErrors.INTERNAL_ERROR)
 
     errors = result.get("errors")
+    if errors and errors_as_tool_error:
+        # MCP-native failure: any GraphQL error (whole-document or
+        # field-level) rides the isError channel.
+        raise ToolError("; ".join(render_graphql_error(e) for e in errors))
     if errors and "data" not in result:
         # Whole-document failure: parse/validation level.
         kind = (
