@@ -383,6 +383,38 @@ mcp = FastAPIMCP(
 mcp.run()  # streamable HTTP, 127.0.0.1:8000 — mcp.run(host="0.0.0.0", port=9000)
 ```
 
+<details>
+<summary><b>Fitting into an existing service</b> — transport format, mounting shape, lifespan ownership, FastMCP construction</summary>
+
+- **`json_response=True`** on `run()` / `mount_to()` answers POSTs with plain
+  `application/json` instead of SSE (for gateways that buffer event streams;
+  GET streams and DELETE are unaffected). `stateless_http=True` composes with it.
+- **`mount_to(app, "/mcp", route_mode="route")`** registers ONE exact route
+  (`GET`/`POST`/`DELETE` at `/mcp`) whose endpoint is the MCP sub-app instead
+  of a prefix `Mount`. The sub-app's own middleware stack still wraps every
+  request (CORS, auth, the selective gate), host routes keep precedence, and
+  anything else under `/mcp/…` falls through to *your* 404 handlers — the fit
+  for services that own their error shape or already have an exact `/mcp`
+  route. `auth_at_root=True` always splices exact routes (plus OAuth routes at
+  the root).
+- **Lifespan**: Starlette never runs a mounted app's lifespan, and fastmcp's
+  session manager needs one, so `mount_to` chains the MCP sub-app's lifespan
+  into the host's (idempotently). `compose_lifespan=False` leaves the host
+  untouched; `mount_to` returns the sub-app, and `async with mcp.lifespan():`
+  runs *that* sub-app's lifespan yourself — exactly once. (The wrapped app's
+  lifespan is the invoker's: lazy on first call, or the host itself when you
+  mount into the same app.)
+- **`FastAPIMCP(app, fastmcp_kwargs={"mask_error_details": False, "version": "1.2"})`**
+  forwards constructor flags to the underlying `fastmcp.FastMCP` (`name`,
+  `auth`, `instructions` are the dedicated parameters and win).
+  **`fastmcp_factory=lambda **kw: MyFastMCP(**kw)`** builds the server
+  yourself (not combinable with `selective_auth`). Middleware can be added
+  after construction with `mcp.mcp.add_middleware(...)` — before
+  `mount_to` / `run` builds the transport, it is included. `mcp.http_app()`
+  exposes the configured ASGI app for integrating it by hand.
+
+</details>
+
 ### Modes
 
 Three shapes over one engine. Every mode executes through the **same

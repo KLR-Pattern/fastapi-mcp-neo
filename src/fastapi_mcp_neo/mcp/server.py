@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import FastAPI
@@ -45,10 +45,16 @@ def _compose_lifespan(host: FastAPI, sub_http_app: Any) -> None:
 
     Starlette never runs lifespans of mounted apps, but fastmcp's streamable
     HTTP session manager requires one ("Task group is not initialized").
+    Idempotent per sub-app object: composing the same sub-app twice into one
+    host (a repeated ``mount_to`` of one built ``http_app``) would nest two
+    lifespan runs — the "startup fires twice" class of bug.
     """
     from collections.abc import AsyncIterator
     from contextlib import AsyncExitStack, asynccontextmanager
 
+    composed: set[int] = getattr(host.router.lifespan_context, "_fastapi_mcp_neo_composed", set())
+    if id(sub_http_app) in composed:
+        return
     host_lifespan = host.router.lifespan_context
     sub_lifespan = getattr(sub_http_app, "lifespan", None) or sub_http_app.router.lifespan_context
 
@@ -59,6 +65,7 @@ def _compose_lifespan(host: FastAPI, sub_http_app: Any) -> None:
             await stack.enter_async_context(sub_lifespan(app))
             yield
 
+    combined._fastapi_mcp_neo_composed = composed | {id(sub_http_app)}  # type: ignore[attr-defined]
     host.router.lifespan_context = combined
 
 
@@ -194,6 +201,28 @@ class FastAPIMCP:
             (``content-type`` / ``accept``) are refused as on the passthrough
             side. A raising hook fails that field only. Applies to every
             mode (tools mode runs the same resolvers).
+        custom_scalars: Application-registered GraphQL scalars,
+            ``{python type or annotation: GraphQLScalarType}``, consulted
+            before the built-in map — so a type the bridge would degrade to
+            the JSON scalar (or skip) keeps its typing without forking
+            ``type_builder``. Exact annotation first, then by subclass
+            (register a base class once for a whole hierarchy). Structure
+            (``Optional`` / collections / unions) is still decided by the
+            bridge: a custom scalar never changes a field's shape. A scalar's
+            ``parse_value`` object goes back to the wire through its
+            ``serialize`` on the way to the route. pydantic's URL and email
+            wrappers and constrained datetime classes are built in.
+        fastmcp_kwargs: Extra constructor keyword arguments forwarded to the
+            underlying ``fastmcp.FastMCP`` (``mask_error_details``, ``version``,
+            ``website_url``, …). ``name`` / ``auth`` / ``instructions`` are the
+            dedicated parameters above and win. Middleware can be added after
+            construction with ``mcp.mcp.add_middleware(...)`` — before
+            ``mount_to`` / ``run`` builds the transport, it is included.
+        fastmcp_factory: ``(**kwargs) -> FastMCP`` building the underlying
+            server yourself (a preconfigured subclass, say); it receives the
+            kwargs the bridge would have passed. Must return a ``FastMCP``
+            instance. Not combinable with ``selective_auth`` (that gate is
+            installed on the bridge's own subclass).
     """
 
     def __init__(
@@ -220,6 +249,8 @@ class FastAPIMCP:
         max_selection_depth: int | None = None,
         extra_headers: ExtraHeaders | None = None,
         custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
+        fastmcp_kwargs: Mapping[str, Any] | None = None,
+        fastmcp_factory: Callable[..., Any] | None = None,
     ) -> None:
         if max_selection_depth is not None and max_selection_depth < 1:
             raise GQLMCPConfigError(
@@ -238,6 +269,19 @@ class FastAPIMCP:
         self._name_from = name_from
         tool_name_strategy(name_from)  # raises on an unknown value
         self._max_selection_depth = max_selection_depth
+        if fastmcp_factory is not None and not callable(fastmcp_factory):
+            raise GQLMCPConfigError("fastmcp_factory must be callable: (**kwargs) -> FastMCP")
+        if fastmcp_factory is not None and selective_auth:
+            raise GQLMCPConfigError(
+                "fastmcp_factory cannot be combined with selective_auth=True: the "
+                "selective gate is installed by overriding http_app() on the FastMCP "
+                "subclass the bridge builds, which a custom factory would bypass. Use "
+                "fastmcp_kwargs for constructor flags, or build the selective server "
+                "yourself with fastapi_mcp_neo.mcp.selective_auth."
+            )
+        self._fastmcp_kwargs = dict(fastmcp_kwargs or {})
+        self._fastmcp_factory = fastmcp_factory
+        self._mounted: Any = None
         self._mode = mode
         self._instructions = instructions
         self._progressive_threshold = progressive_threshold
@@ -321,6 +365,13 @@ class FastAPIMCP:
 
         if self._resolved_mode == "tools" and instructions is None:
             instructions = _TOOLS_DEFAULT_INSTRUCTIONS
+        # Ours win over fastmcp_kwargs for the three dedicated parameters.
+        kwargs: dict[str, Any] = {
+            **self._fastmcp_kwargs,
+            "name": name,
+            "auth": auth,
+            "instructions": instructions,
+        }
         if self._selective_auth:
             from fastapi_mcp_neo.mcp.selective_auth import (
                 build_selective_mcp,
@@ -333,11 +384,16 @@ class FastAPIMCP:
                 if self._resolved_mode == "tools"
                 else document_gate(self._handler)
             )
-            mcp = build_selective_mcp(
-                name=name, auth=auth, instructions=instructions, is_protected=gate
-            )
+            mcp = build_selective_mcp(is_protected=gate, **kwargs)
+        elif self._fastmcp_factory is not None:
+            mcp = self._fastmcp_factory(**kwargs)
+            if not isinstance(mcp, FastMCP):
+                raise GQLMCPConfigError(
+                    "fastmcp_factory must return a fastmcp.FastMCP instance, got "
+                    f"{type(mcp).__name__}"
+                )
         else:
-            mcp = FastMCP(name, auth=auth, instructions=instructions)
+            mcp = FastMCP(**kwargs)
         if self._resolved_mode == "tools":
             from fastapi_mcp_neo.mcp.route_tools import plan_route_tools, register_route_tools
 
@@ -373,7 +429,12 @@ class FastAPIMCP:
         return self._mcp
 
     def run(
-        self, *, host: str = "127.0.0.1", port: int = 8000, stateless_http: bool = False
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8000,
+        stateless_http: bool = False,
+        json_response: bool = False,
     ) -> None:
         """Run the MCP server over streamable HTTP.
 
@@ -385,10 +446,50 @@ class FastAPIMCP:
         ``stateless_http=True`` runs one transport per request (no session
         affinity): safe behind multi-worker deployments and non-sticky load
         balancers, at the cost of per-request session setup.
+        ``json_response=True`` answers POSTs with plain ``application/json``
+        instead of SSE (GET streams and DELETE are unaffected).
         """
         self._mcp.run(
-            transport="http", host=host, port=port, stateless_http=stateless_http
+            transport="http",
+            host=host,
+            port=port,
+            stateless_http=stateless_http,
+            json_response=json_response,
         )
+
+    def http_app(
+        self,
+        *,
+        path: str = "/mcp",
+        stateless_http: bool = False,
+        json_response: bool = False,
+    ) -> Any:
+        """The configured streamable-HTTP ASGI app (what ``mount_to`` mounts
+        and ``run`` serves), for integrating it yourself. Its lifespan must
+        run for the session manager to work — ``lifespan()`` is that
+        building block. ``path`` is the path the app expects to be served
+        at (the internal route's path)."""
+        return self._mcp.http_app(
+            path=path, stateless_http=stateless_http, json_response=json_response
+        )
+
+    def lifespan(self, http_app: Any = None) -> Any:
+        """``async with mcp.lifespan(): …`` — run ONLY the MCP sub-app's
+        lifespan (startup, then shutdown on exit): the one ``mount_to`` most
+        recently mounted by default, or the ``http_app`` it returned. For
+        ``mount_to(…, compose_lifespan=False)``: the host's lifespan is left
+        untouched, so an application with its own lifespan runner starts the
+        mounted sub-app itself, exactly once. (A fresh ``http_app()`` would
+        NOT do — it is a different sub-app from the mounted one.)"""
+        from asgi_lifespan import LifespanManager
+
+        app = http_app if http_app is not None else self._mounted
+        if app is None:
+            raise GQLMCPConfigError(
+                "lifespan() needs the mounted sub-app: call mount_to(...) first, or "
+                "pass the app it returned"
+            )
+        return LifespanManager(app)
 
     def mount_to(
         self,
@@ -397,44 +498,71 @@ class FastAPIMCP:
         *,
         auth_at_root: bool = False,
         stateless_http: bool = False,
-    ) -> None:
+        json_response: bool = False,
+        route_mode: Literal["mount", "route"] = "mount",
+        compose_lifespan: bool = True,
+    ) -> Any:
         """Mount the MCP server into a FastAPI app (streamable HTTP).
 
-        The endpoint is served at ``{path}/`` — e.g. ``/mcp/`` by default.
-        Mounting into the SAME app that fastapi-mcp-neo wraps disables the invoker's
-        lifespan management (the app's own uvicorn lifespan drives it once).
-        Mounting into a different app leaves it managed, but that app will not
-        run the wrapped app's startup hooks — prefer mounting into the same app.
+        Returns the streamable-HTTP sub-app that was mounted — the object
+        whose lifespan ``compose_lifespan`` chains (or that you run yourself
+        through ``lifespan(app)``).
+
+        The endpoint is served at ``{path}/`` — e.g. ``/mcp/`` by default —
+        except in ``route_mode="route"``, where it is served at ``{path}``
+        exactly. Mounting into the SAME app that fastapi-mcp-neo wraps
+        disables the invoker's lifespan management (the app's own uvicorn
+        lifespan drives it once). Mounting into a different app leaves it
+        managed, but that app will not run the wrapped app's startup hooks —
+        prefer mounting into the same app.
 
         ``auth_at_root`` (requires ``auth=``): serve the MCP endpoint at
-        ``path`` but host the auth provider's routes — OAuth endpoints,
+        ``path`` and host the auth provider's routes — OAuth endpoints,
         consent page, ``/.well-known/*`` discovery — at the host app's ROOT
-        instead of under the mount. Use this when the upstream IdP's
-        registered callback lives at the root domain (e.g. reusing an OAuth
-        app whose callback is ``/auth/callback`` via a ``redirect_path``
-        subdirectory).
+        instead of under the mount. The endpoint is spliced as exact routes
+        (see ``route_mode``). Use this when the upstream IdP's registered
+        callback lives at the root domain (e.g. reusing an OAuth app whose
+        callback is ``/auth/callback`` via a ``redirect_path`` subdirectory).
 
         ``stateless_http=True`` runs one transport per request (no session
         affinity): the right mode when several workers / pods serve the
         mount behind a non-sticky load balancer — stateful streamable HTTP
         sessions otherwise 404 when a request lands on a worker that did
-        not create them.
+        not create them. ``json_response=True`` answers POSTs with plain
+        ``application/json`` instead of SSE.
+
+        ``route_mode``: ``"mount"`` (default) is a Starlette ``Mount`` — a
+        prefix, so everything under ``{path}/`` goes to the MCP sub-app and
+        its 404/405s are the sub-app's, not your app's exception handlers.
+        ``"route"`` registers ONE exact route at ``{path}``
+        (GET/POST/DELETE) whose endpoint is the sub-app: the sub-app's own
+        middleware stack (CORS, body limit, auth, the selective gate) still
+        wraps every request, host routes keep precedence, and anything
+        else under the prefix falls through to the host's handlers — the
+        fit for services that already own their 404 shape or an exact
+        ``/mcp`` route of their own.
+
+        ``compose_lifespan=False`` leaves the host's lifespan untouched.
+        Starlette never runs a mounted app's lifespan and fastmcp's session
+        manager needs one, so by default the sub-app's lifespan is chained
+        into the host's (idempotently). Turn it off when the host has its
+        own lifespan management and run ``async with mcp.lifespan(): …``
+        yourself — exactly once, on the returned sub-app.
         """
+        if route_mode not in ("mount", "route"):
+            raise GQLMCPConfigError(
+                f"unknown route_mode {route_mode!r}: expected 'mount' or 'route'"
+            )
         if auth_at_root and getattr(self._mcp, "auth", None) is None:
             raise GQLMCPConfigError(
                 "auth_at_root requires FastAPIMCP(..., auth=...) — no auth provider set"
             )
+        self._prepare_host(app)
+        transport = {"stateless_http": stateless_http, "json_response": json_response}
         if auth_at_root:
-            http_app = self._mcp.http_app(path=path, stateless_http=stateless_http)
-            if app is self._handler.invoker.app:
-                self._handler.invoker.disable_lifespan_management()
-            else:
-                logger.warning(
-                    "Mounting fastapi-mcp-neo into a different app than the one it wraps: "
-                    "the wrapped app's lifespan events will not fire unless "
-                    "something else runs them."
-                )
-            _compose_lifespan(app, http_app)
+            http_app = self._mcp.http_app(path=path, **transport)
+            if compose_lifespan:
+                _compose_lifespan(app, http_app)
             # No Mount("") here: it is a catch-all, so any host route added
             # AFTER this call would silently 404 behind it. Instead, splice
             # the routes (appended last — host routes keep precedence) and
@@ -456,9 +584,48 @@ class FastAPIMCP:
                 app.router.routes.append(route)
             for middleware in getattr(http_app, "user_middleware", []):
                 app.add_middleware(middleware.cls, **(middleware.kwargs or {}))
-            return
+            self._mounted = http_app
+            return http_app
+        if route_mode == "route":
+            # The sub-app keeps its own path: a Route does not strip a
+            # prefix (a Mount does), so build it at `path` and hand the whole
+            # ASGI app over as the endpoint — Starlette dispatches ASGI-app
+            # endpoints with the raw scope, running the sub-app's ENTIRE
+            # middleware stack per request (fastmcp mounts its own
+            # streamable endpoint exactly this way).
+            from starlette.routing import Route
+
+            http_app = self._mcp.http_app(path=path, **transport)
+            if compose_lifespan:
+                _compose_lifespan(app, http_app)
+            app.router.routes.append(
+                Route(
+                    path,
+                    endpoint=http_app,
+                    methods=["GET", "POST", "DELETE"],
+                    name="fastapi_mcp_neo",
+                )
+            )
+            self._expose_well_known(app)
+            self._mounted = http_app
+            return http_app
+        # http_app's internal route defaults to "/mcp"; re-root it to "/" so the
+        # mount path itself is the endpoint (a Mount strips its prefix).
+        http_app = self._mcp.http_app(path="/", **transport)
+        # Starlette does NOT run lifespans of mounted sub-apps; fastmcp's
+        # streamable HTTP session manager needs one, so compose it into the
+        # host app's lifespan.
+        if compose_lifespan:
+            _compose_lifespan(app, http_app)
+        app.mount(path, http_app)
+        self._expose_well_known(app)
+        self._mounted = http_app
+        return http_app
+
+    def _prepare_host(self, app: FastAPI) -> None:
+        """Invoker lifespan policy for the host we are mounting into."""
         if app is self._handler.invoker.app:
-            # Same app: its server lifespan already (or will) run; a second
+            # Same app: its server lifespan already (will) run; a second
             # LifespanManager would drive startup twice.
             self._handler.invoker.disable_lifespan_management()
         else:
@@ -467,22 +634,16 @@ class FastAPIMCP:
                 "the wrapped app's lifespan events will not fire unless "
                 "something else runs them."
             )
-        # http_app's internal route defaults to "/mcp"; re-root it to "/" so the
-        # mount path itself is the endpoint.
-        http_app = self._mcp.http_app(path="/", stateless_http=stateless_http)
-        # Starlette does NOT run lifespans of mounted sub-apps; fastmcp's
-        # streamable HTTP session manager needs one, so compose it into the
-        # host app's lifespan.
-        _compose_lifespan(app, http_app)
-        app.mount(path, http_app)
-        # OAuth discovery (RFC 9728): the 401 challenge advertises the
-        # protected-resource metadata at a HOST-ROOT well-known URL, but the
-        # mount above shifts the auth routes under `path` — re-expose the
-        # well-known ones at the root where clients expect them.
-        auth = getattr(self._mcp, "auth", None)
-        if auth is not None:
-            existing = {getattr(r, "path", None) for r in app.router.routes}
-            for route in auth.get_well_known_routes():
-                if route.path not in existing:
-                    app.router.routes.append(route)
 
+    def _expose_well_known(self, app: FastAPI) -> None:
+        """OAuth discovery (RFC 9728): the 401 challenge advertises the
+        protected-resource metadata at a HOST-ROOT well-known URL, but the
+        mount shifts the auth routes under `path` — re-expose the well-known
+        ones at the root where clients expect them (never duplicated)."""
+        auth = getattr(self._mcp, "auth", None)
+        if auth is None:
+            return
+        existing = {getattr(r, "path", None) for r in app.router.routes}
+        for route in auth.get_well_known_routes():
+            if route.path not in existing:
+                app.router.routes.append(route)

@@ -125,14 +125,14 @@ def document_gate(handler: RouterGraphQLHandler) -> Protected:
     return is_protected
 
 
-def build_selective_mcp(
-    *, name: str, auth: Any, instructions: str | None, is_protected: Protected
-) -> Any:
+def build_selective_mcp(*, is_protected: Protected, **fastmcp_kwargs: Any) -> Any:
     """A ``FastMCP`` whose ``http_app()`` swaps in the selective middleware.
 
     ``http_app()`` is the single hook every serving path goes through —
     ``run()`` builds it internally and both ``mount_to()`` flavours call it —
-    so one override covers them all."""
+    so one override covers them all. ``fastmcp_kwargs`` are the ``FastMCP``
+    constructor arguments (``name``, ``auth``, ``instructions``, and any
+    ``fastmcp_kwargs=`` the user passed)."""
     from fastmcp import FastMCP
 
     class _SelectiveFastMCP(FastMCP):
@@ -147,7 +147,7 @@ def build_selective_mcp(
                 )
             return app
 
-    return _SelectiveFastMCP(name, auth=auth, instructions=instructions)
+    return _SelectiveFastMCP(**fastmcp_kwargs)
 
 
 def swap_auth_middleware(app: Any, is_protected: Protected) -> int:

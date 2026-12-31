@@ -87,6 +87,23 @@
   schema builder and the invoker: a scalar's `parse_value` object goes back
   to the wire through its `serialize` for body, query, path and header
   arguments. The `Literal` parts of #21 already worked on 0.19.
+- **Integration knobs for serving inside an existing service (#19).**
+  `run()` / `mount_to()` take `json_response=True` (plain `application/json`
+  answers to POSTs instead of SSE; GET streams and DELETE unaffected).
+  `mount_to(..., route_mode="route")` registers one exact `GET`/`POST`/
+  `DELETE` route at `path` whose endpoint is the MCP sub-app instead of a
+  prefix `Mount`: the sub-app's own middleware stack (CORS, body limit,
+  auth, the selective gate) still wraps every request, host routes keep
+  precedence, and anything else under the prefix falls through to the host's
+  handlers — services that own their 404 shape or an exact `/mcp` route can
+  now integrate without a catch-all. `mount_to` returns the mounted sub-app.
+  `compose_lifespan=False` leaves the host's lifespan untouched;
+  `async with mcp.lifespan():` runs the mounted sub-app's lifespan yourself
+  (composition is now idempotent per sub-app, so a repeated compose cannot
+  start it twice). `fastmcp_kwargs={...}` forwards constructor flags to
+  `fastmcp.FastMCP`; `fastmcp_factory=(**kw) -> FastMCP` builds the server
+  yourself (refused with `selective_auth`, whose gate lives on the bridge's
+  own subclass). `FastAPIMCP.http_app()` is public.
 
 ### Fixed
 
