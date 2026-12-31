@@ -106,6 +106,7 @@ class RouterGraphQLHandler:
             exclude_tags=exclude_tags,
             allow_mutation=allow_mutation,
             include_hidden=include_hidden,
+            passthrough_headers=self._passthrough_headers,
             exclude_deprecated=exclude_deprecated,
         ).scan(self._types)
         self._builder = SchemaBuilder(

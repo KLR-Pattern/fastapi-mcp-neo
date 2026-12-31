@@ -339,12 +339,14 @@ def _dataclass_specs(dc: Any, *, input_side: bool) -> Iterator[FieldSpec]:
         )
 
 
-def sanitize_graphql_name(name: str, *, what: str = "name") -> str:
-    """Coerce an identifier into a legal GraphQL name (warns when changed)."""
+def sanitize_graphql_name(name: str, *, what: str = "name", warn: bool = True) -> str:
+    """Coerce an identifier into a legal GraphQL name (warns when changed,
+    unless ``warn=False`` — for paths where the change is the norm, like
+    kebab-case header names)."""
     sanitized = re.sub(r"[^_a-zA-Z0-9]", "_", name)
     if not sanitized or sanitized[0].isdigit():
         sanitized = f"_{sanitized or 'unnamed'}"
-    if sanitized != name:
+    if sanitized != name and warn:
         logger.warning("Sanitized GraphQL %s %r -> %r", what, name, sanitized)
     return sanitized
 

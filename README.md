@@ -326,7 +326,7 @@ the schema predictable:
 | `deprecated=True` | GraphQL-native `@deprecated` — hidden from plain introspection, still executable; `exclude_deprecated=True` drops the route instead |
 | requiredness | BaseModel fields: pydantic's `is_required()`; TypedDicts: the required-key set; dataclasses: no `default` and no `default_factory`. A dataclass factory default carries no GraphQL default — calling the factory at build time would be a side effect |
 | `Field(exclude=True)` | never a GraphQL **output** field (it never serializes) but still a valid **input** field — exclude is serialization-only |
-| optional `Header()` / `Cookie()` params | never GraphQL arguments: optional ones are simply not sent, REQUIRED ones skip the route — credentials ride `passthrough_headers`, not arguments |
+| `Header()` / `Cookie()` params | REQUIRED ones become GraphQL arguments the caller fills (idempotency keys, API keys, session cookies): wire name by FastAPI's rules (`x_api_key` → `x-api-key`, `alias=` as is), cookies joined into one `cookie` header. Optional ones are not sent (the route keeps its default, or `passthrough_headers` forwards the caller's value). A wire name that collides with `passthrough_headers` skips the route with the fix in the reason — pick one source. Server-known headers (provenance, tenant) are neither: see the `extra_headers` hook |
 | `@app.api_route(methods=["GET", "POST"])` | the first verb in GET/POST/PUT/PATCH/DELETE priority wins; the dropped verbs are warned about |
 | HTTP verb | read/write classification (GET reads, writes carry `destructiveHint`); `@mcp_query` / `@mcp_mutation` override per route when the verb lies |
 | sync `def` endpoints | run through Starlette's anyio threadpool — transparent to the bridge |

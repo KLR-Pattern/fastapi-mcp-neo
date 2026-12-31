@@ -5,11 +5,13 @@ Factories are FUNCTIONS called per test. Several build mutable state
 module-level app instance would leak state between tests. Never bind one.
 """
 
+from enum import Enum
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel
 
 from tests.support.models import (
     ItemCreate,
@@ -239,3 +241,55 @@ def add_ping(app: FastAPI) -> None:
     @app.get("/ping", response_model=str, tags=["t"])
     async def ping() -> str:
         return "pong"
+
+
+class HeadersSeen(BaseModel):
+    """What a header_args_app route observed on its request."""
+
+    idempotency_key: str | None = None
+    region: str | None = None
+    raw_name: str | None = None
+    retries: int | None = None
+    sid: str | None = None
+    theme: str | None = None
+    authorization: str | None = None
+
+
+def header_args_app() -> FastAPI:
+    """REQUIRED Header()/Cookie() parameters in every shape the bridge
+    accepts: kebab-case wire name, alias, convert_underscores=False, a
+    non-str scalar, two cookies on one route — plus a collision with the
+    passthrough default (skipped unless the whitelist drops it)."""
+
+    class Region(str, Enum):
+        eu = "eu"
+        us = "us"
+
+    app = FastAPI()
+
+    @app.post("/pay", response_model=HeadersSeen, tags=["hdr"])
+    async def pay(
+        idempotency_key: str = Header(),
+        retries: int = Header(),
+        authorization: str | None = Header(default=None),
+    ) -> HeadersSeen:
+        return HeadersSeen(
+            idempotency_key=idempotency_key, retries=retries, authorization=authorization
+        )
+
+    @app.get("/region", response_model=HeadersSeen, tags=["hdr"])
+    async def region(
+        region: Region = Header(alias="X-Region"),
+        raw_name: str = Header(convert_underscores=False),
+    ) -> HeadersSeen:
+        return HeadersSeen(region=region.value, raw_name=raw_name)
+
+    @app.get("/prefs", response_model=HeadersSeen, tags=["hdr"])
+    async def prefs(sid: str = Cookie(), theme: str = Cookie(alias="theme")) -> HeadersSeen:
+        return HeadersSeen(sid=sid, theme=theme)
+
+    @app.get("/locked", response_model=HeadersSeen, tags=["hdr"])
+    async def locked(authorization: str = Header()) -> HeadersSeen:
+        return HeadersSeen(authorization=authorization)
+
+    return app

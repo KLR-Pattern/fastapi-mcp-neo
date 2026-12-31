@@ -6,6 +6,7 @@ through handler.execute lives in integration/test_handler_runtime.py.
 """
 
 from contextlib import asynccontextmanager
+from http.cookies import SimpleCookie
 from typing import Any
 
 import pytest
@@ -109,6 +110,60 @@ class TestBuildRequest:
         r = route_for(app, "GET", "/items/{item_id}")
         with pytest.raises(GraphQLError, match="path parameter 'item_id'"):
             build_request(r, {})
+
+
+class TestBuildRequestHeaders:
+    """Required Header()/Cookie() parameters become outbound headers (the
+    wire name, lowercased) and one joined `cookie` header — below the
+    passthrough/hook layer, so that layer still wins on a clash."""
+
+    @staticmethod
+    def _route(method: str, path: str) -> RouteInfo:
+        from tests.support.apps import header_args_app
+
+        routes, _ = RouterScanner(header_args_app(), allow_mutation=True).scan()
+        return next(r for r in routes if r.method == method and r.path == path)
+
+    def test_headers_rendered_with_lowercase_wire_names(self):
+        r = self._route("POST", "/pay")
+        plan = build_request(
+            r,
+            {"idempotency-key": "k-1", "retries": 3},  # keyed by WIRE name (the resolver renames)
+            {"authorization": "Bearer jwt-alice"},  # the optional one rides passthrough
+        )
+        assert plan.headers["idempotency-key"] == "k-1"  # wire name, lowercase
+        assert plan.headers["retries"] == "3"  # int -> str
+        assert plan.headers["authorization"] == "Bearer jwt-alice"
+
+    def test_enum_header_renders_its_value(self):
+        r = self._route("GET", "/region")
+        Region = next(p.annotation for p in r.header_params if p.name == "X-Region")
+        plan = build_request(r, {"X-Region": Region.us, "raw_name": "kept"})
+        assert plan.headers["x-region"] == "us"
+        assert plan.headers["raw_name"] == "kept"  # convert_underscores=False respected
+
+    def test_cookies_join_into_one_header_with_quoting(self):
+        r = self._route("GET", "/prefs")
+        plan = build_request(r, {"sid": "abc", "theme": "dark mode;vip"})
+        # serialized by http.cookies; the server-side parser (Starlette uses
+        # the same) decodes the escape back to the original value
+        jar = SimpleCookie(plan.headers["cookie"])
+        assert {k: m.value for k, m in jar.items()} == {"sid": "abc", "theme": "dark mode;vip"}
+        assert plan.headers["cookie"].startswith("sid=abc; ")
+
+    def test_hook_layer_wins_over_a_header_argument(self):
+        r = self._route("POST", "/pay")
+        plan = build_request(
+            r, {"idempotency-key": "arg", "retries": 1}, {"idempotency-key": "server"}
+        )
+        assert plan.headers["idempotency-key"] == "server"
+
+    def test_missing_required_header_is_a_field_error(self):
+        r = self._route("POST", "/pay")
+        with pytest.raises(
+            GraphQLError, match="Missing required header parameter 'idempotency-key'"
+        ):
+            build_request(r, {"retries": 1})
 
 
 class TestLifecycle:

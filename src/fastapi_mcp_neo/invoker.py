@@ -18,6 +18,7 @@ from datetime import date, datetime
 from datetime import time as dt_time
 from decimal import Decimal
 from enum import Enum
+from http.cookies import SimpleCookie
 from typing import Any
 from urllib.parse import quote
 from uuid import UUID
@@ -252,6 +253,31 @@ def build_request(
     headers = dict(_BASE_HEADERS)
     if json_body is not None:
         headers["content-type"] = "application/json"
+    # Required Header()/Cookie() parameters — the caller's arguments become
+    # outbound headers (lowercase names: HTTP field names are case-insensitive
+    # and FastAPI reads them so) and cookies (one `cookie` header, serialized
+    # by http.cookies so values needing quotes get them). They sit BELOW the
+    # passthrough/hook layer in build order: a colliding passthrough name is
+    # a scan-time skip, and the extra_headers hook overriding one is the
+    # server's intent.
+    cookie_jar: dict[str, str] = {}
+    for param in route.header_params:
+        value = kwargs.get(param.name, param.default)
+        rendered = _render_param(value)
+        if rendered is None:
+            if param.required:
+                raise GraphQLError(
+                    f"Missing required {'cookie' if param.cookie else 'header'} "
+                    f"parameter '{param.name}' for {route.method} {route.path}",
+                    extensions={"code": "BAD_REQUEST"},
+                )
+            continue
+        if param.cookie:
+            cookie_jar[param.name] = str(rendered)
+        else:
+            headers[param.name.lower()] = str(rendered)
+    if cookie_jar:
+        headers["cookie"] = SimpleCookie(cookie_jar).output(header="", sep="; ").strip()
     if extra_headers:
         headers.update(dict(extra_headers))
 

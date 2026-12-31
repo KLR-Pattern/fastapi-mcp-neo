@@ -54,6 +54,24 @@
   request). Protocol headers (`content-type` / `accept`) are refused as on
   the passthrough side; a raising hook fails that field only. All modes.
   `HeaderContext` / `ExtraHeaders` are exported.
+- **Required `Header()` / `Cookie()` parameters are bridged as arguments
+  (#15, second half).** Such routes used to skip outright ("cannot be a
+  GraphQL argument"); now the caller supplies them — idempotency keys, API
+  keys, session cookies — as typed, required GraphQL/tool arguments. Wire
+  names follow FastAPI's own rules (`x_api_key` → `x-api-key`,
+  `Header(alias=…)` as given, `convert_underscores=False` preserved) and are
+  emitted lowercase; cookies are joined into one `cookie` header (serialized
+  with `http.cookies`, so values that need quoting get it). Optional
+  header/cookie parameters stay as before (not sent; the route keeps its
+  default or the forwarded value). Three cases still skip, each with its fix
+  in the reason: a header the invoker owns (`content-type` / `accept` /
+  `cookie` as `Header()`), a repeated header (`list[str]` — the bridge sends
+  one value per header), and a wire name colliding with `passthrough_headers`
+  (two sources for one header: drop it from the whitelist or make the
+  parameter optional). `RouterScanner(passthrough_headers=…)` carries the
+  deployment's whitelist so `readiness()` reflects it; same default as the
+  handler. The passthrough/hook layer still wins over a same-named argument.
+  Multipart/file inputs remain unbridged (separate issue).
 
 ### Fixed
 

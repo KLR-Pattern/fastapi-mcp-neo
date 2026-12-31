@@ -69,7 +69,12 @@ def _argument(param: ParamInfo, types: TypeBuilder, route: RouteInfo) -> GraphQL
 
 def _arguments(route: RouteInfo, types: TypeBuilder) -> dict[str, GraphQLArgument]:
     args: dict[str, GraphQLArgument] = {}
-    for param in (*route.path_params, *route.query_params, *route.body_params):
+    for param in (
+        *route.path_params,
+        *route.query_params,
+        *route.body_params,
+        *route.header_params,
+    ):
         gname = param.gname or param.name  # sanitized when the wire name is
         # not a legal GraphQL identifier
         if gname in args:
@@ -86,7 +91,12 @@ def _resolver(route: RouteInfo, invoker: RouteInvoker, hook: ExtraHeaders | None
     # kwargs keyed by the (legal) GraphQL name, the request needs the wire one.
     rename = {
         p.gname: p.name
-        for p in (*route.path_params, *route.query_params, *route.body_params)
+        for p in (
+            *route.path_params,
+            *route.query_params,
+            *route.body_params,
+            *route.header_params,
+        )
         if p.gname and p.gname != p.name
     }
 

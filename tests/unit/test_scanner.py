@@ -9,11 +9,11 @@ import logging
 from enum import Enum
 from typing import Annotated, Any
 
-from fastapi import APIRouter, FastAPI, Form, Query, WebSocket
+from fastapi import APIRouter, Cookie, Depends, FastAPI, Form, Header, Query, WebSocket
 from pydantic import BaseModel, Field
 
 from fastapi_mcp_neo.scanner import RouterScanner, SkipRecord
-from tests.support.apps import scanner_app
+from tests.support.apps import header_args_app, scanner_app
 from tests.support.models import Err, ItemCreate, ItemOut
 
 
@@ -190,9 +190,15 @@ class TestSkips:
         routes, _ = scan(scanner_app(), include_hidden=True)
         assert any(r.path == "/hidden" for r in routes)
 
-    def test_required_header_skipped(self):
-        _, skips = scan(scanner_app())
-        assert any("header/cookie" in r for r in skip_reasons(skips, "/needs-header"))
+    def test_required_header_is_bridged_not_skipped(self):
+        """A REQUIRED Header() is an argument the caller fills (issue #15);
+        the blanket skip it used to get is gone."""
+        routes, skips = scan(scanner_app())
+        (param,) = by_field(routes, "needs_header").header_params
+        assert (param.name, param.gname, param.required, param.cookie) == (
+            "x-token", "x_token", True, False
+        )
+        assert skip_reasons(skips, "/needs-header") == []
 
     def test_head_options_only_route_ignored(self):
         """HEAD/OPTIONS register no bridgable verb: the route vanishes
@@ -539,7 +545,8 @@ class TestReadiness:
     def test_skips_section_lists_exclusions(self):
         report = RouterScanner(scanner_app()).readiness()
         paths = {s.path for s in report.skips}
-        assert {"/raw", "/stream", "/needs-header", "/hidden"} <= paths
+        assert {"/raw", "/stream", "/hidden"} <= paths
+        assert "/needs-header" not in paths, "required headers bridge now"
         assert not report.ready
 
     def test_records_carry_tags(self):
@@ -720,3 +727,149 @@ class TestOperationId:
         routes, skips = scan(app)
         assert skips == []
         assert {r.path: r.operation_id for r in routes} == {"/a": "items_a_get", "/b": None}
+
+
+class TestHeaderParams:
+    """REQUIRED Header()/Cookie() parameters bridge as GraphQL arguments
+    (issue #15): wire names follow FastAPI's own rules, cookies join into
+    one `cookie` header, and the three cases that still skip each carry
+    their fix in the reason. Optional parameters are left alone."""
+
+    def test_wire_names_follow_fastapi_rules(self):
+        routes, skips = scan(header_args_app(), allow_mutation=True, passthrough_headers=[])
+        assert skips == []  # the whitelist is empty: /locked bridges too
+        by = {r.path: r for r in routes}
+        (auth,) = by["/locked"].header_params
+        assert auth.name == "authorization" and not auth.cookie
+        pay = {p.name: p for p in by["/pay"].header_params}
+        assert set(pay) == {"idempotency-key", "retries"}, "optional authorization is omitted"
+        assert pay["idempotency-key"].gname == "idempotency_key"  # sanitized wire name
+        assert pay["idempotency-key"].raw_name == "idempotency_key"  # function-arg name
+        assert pay["retries"].annotation is int and pay["retries"].required
+        region = {p.raw_name: p for p in by["/region"].header_params}
+        assert (region["region"].name, region["region"].gname) == ("X-Region", "X_Region")
+        assert region["region"].annotation is not None  # the enum type rides along
+        assert region["raw_name"].name == "raw_name"  # convert_underscores=False kept
+        prefs = {p.name: p for p in by["/prefs"].header_params}
+        assert set(prefs) == {"sid", "theme"} and all(p.cookie for p in prefs.values())
+
+    def test_kebab_case_wire_names_do_not_warn(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="fastapi_mcp_neo.type_builder"):
+            scan(header_args_app(), allow_mutation=True)
+        assert not [r for r in caplog.records if "Sanitized GraphQL argument" in r.getMessage()]
+
+    def test_optional_header_and_cookie_are_omitted(self):
+        app = FastAPI()
+
+        @app.get("/x", response_model=ItemOut)
+        async def x(
+            a: str | None = Header(default=None),
+            b: str | None = Cookie(default=None),
+            c: str = "d",
+        ) -> ItemOut:
+            return ItemOut(id=1, name=a or b or c)
+
+        routes, skips = scan(app)
+        assert skips == [] and routes[0].header_params == ()
+        assert {p.name for p in routes[0].query_params} == {"c"}
+
+    def test_repeated_header_skips_with_the_fix(self):
+        app = FastAPI()
+
+        @app.get("/x", response_model=ItemOut)
+        async def x(accept_versions: list[str] = Header()) -> ItemOut:
+            return ItemOut(id=1, name=",".join(accept_versions))
+
+        routes, skips = scan(app)
+        assert routes == []
+        (reason,) = skip_reasons(skips, "/x")
+        assert "repeated" in reason and "accept-versions" in reason and "scalar" in reason
+
+    def test_invoker_owned_headers_skip(self):
+        app = FastAPI()
+
+        @app.get("/ct", response_model=ItemOut)
+        async def ct(content_type: str = Header()) -> ItemOut:
+            return ItemOut(id=1, name=content_type)
+
+        @app.get("/accept", response_model=ItemOut)
+        async def accept_(accept: str = Header()) -> ItemOut:
+            return ItemOut(id=1, name=accept)
+
+        @app.get("/raw-cookie", response_model=ItemOut)
+        async def raw_cookie(raw: str = Header(alias="Cookie")) -> ItemOut:
+            return ItemOut(id=1, name=raw)
+
+        routes, skips = scan(app)
+        assert routes == []
+        cases = (("/ct", "content-type"), ("/accept", "accept"), ("/raw-cookie", "Cookie"))
+        for path, wire in cases:
+            reason = skip_reasons(skips, path)[0]
+            assert f"'{wire}'" in reason and "the invoker owns" in reason
+
+    def test_passthrough_collision_skips_with_both_remededies(self):
+        routes, skips = scan(header_args_app())
+        (reason,) = skip_reasons(skips, "/locked")
+        assert "collides with passthrough_headers ('authorization')" in reason
+        assert "remove it from passthrough_headers" in reason
+        assert "make the parameter optional" in reason
+        assert "/locked" not in {r.path for r in routes}
+
+    def test_passthrough_collision_clears_when_the_whitelist_drops_it(self):
+        routes, skips = scan(header_args_app(), passthrough_headers=[])
+        assert skips == []
+        (param,) = by_field(routes, "locked").header_params
+        assert param.name == "authorization" and not param.cookie
+
+    def test_cookie_parameter_versus_forwarded_cookie_header(self):
+        app = FastAPI()
+
+        @app.get("/x", response_model=ItemOut)
+        async def x(sid: str = Cookie()) -> ItemOut:
+            return ItemOut(id=1, name=sid)
+
+        _, skips = scan(app, passthrough_headers=["cookie"])
+        assert "cookie parameter 'sid' collides" in skip_reasons(skips, "/x")[0]
+
+    def test_same_name_as_a_query_parameter_is_an_argument_collision(self):
+        app = FastAPI()
+
+        @app.get("/x", response_model=ItemOut)
+        async def x(x_key: str = Query(), x_key_h: str = Header(alias="x_key")) -> ItemOut:
+            return ItemOut(id=1, name=x_key + x_key_h)
+
+        routes, skips = scan(app)
+        assert routes == []
+        assert "two parameters map to GraphQL argument 'x_key'" in skip_reasons(skips, "/x")[0]
+
+    def test_header_in_a_dependency_merges_like_query_params(self):
+        app = FastAPI()
+
+        def tenant(x_tenant: str = Header()) -> str:
+            return x_tenant
+
+        @app.get("/a", response_model=ItemOut, dependencies=[Depends(tenant)])
+        async def a() -> ItemOut:
+            return ItemOut(id=1, name="a")
+
+        @app.get("/b", response_model=ItemOut)
+        async def b(t: str = Depends(tenant)) -> ItemOut:
+            return ItemOut(id=1, name=t)
+
+        routes, skips = scan(app)
+        assert skips == []
+        assert all([p.name for p in r.header_params] == ["x-tenant"] for r in routes)
+
+    def test_readiness_honours_the_deployment_passthrough(self):
+        ready = RouterScanner(header_args_app(), passthrough_headers=[]).readiness()
+        assert ready.skips == ()
+        colliding = RouterScanner(
+            header_args_app(), passthrough_headers=["authorization"]
+        ).readiness()
+        assert [s.path for s in colliding.skips] == ["/locked"]
+
+    def test_old_blanket_reason_is_gone(self):
+        _, skips = scan(scanner_app(), allow_mutation=True)
+        assert not any("cannot be a GraphQL" in s.reason for s in skips)

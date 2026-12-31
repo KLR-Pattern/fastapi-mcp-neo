@@ -11,15 +11,15 @@ from __future__ import annotations
 import fnmatch
 import inspect
 import logging
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, TypeVar
+from typing import Any, TypeVar, get_origin
 
 from fastapi import FastAPI
 from fastapi.dependencies.models import Dependant
 from fastapi.dependencies.utils import get_typed_return_annotation
-from fastapi.params import File, Form
+from fastapi.params import Cookie, File, Form
 from fastapi.responses import Response
 from fastapi.routing import APIRoute
 from fastapi.security.base import SecurityBase
@@ -124,6 +124,9 @@ class ParamInfo:
     # GraphQL-side argument name when the wire name is not a legal GraphQL
     # identifier (empty = same as ``name``); the resolver translates back.
     gname: str = ""
+    # A required ``Cookie()`` parameter: emitted into the single outbound
+    # ``cookie`` header (``name=value; …``) rather than as its own header.
+    cookie: bool = False
 
 
 @dataclass(frozen=True)
@@ -137,6 +140,12 @@ class RouteInfo:
     path_params: tuple[ParamInfo, ...] = ()
     query_params: tuple[ParamInfo, ...] = ()
     body_params: tuple[ParamInfo, ...] = ()
+    # REQUIRED ``Header()`` / ``Cookie()`` parameters, bridged as arguments:
+    # the caller supplies them (idempotency keys, API keys, session
+    # cookies — values only the caller knows). Optional ones are omitted.
+    # Server-known headers (provenance, tenant) are NOT this: they belong
+    # to the ``extra_headers`` hook.
+    header_params: tuple[ParamInfo, ...] = ()
     response_annotation: Any = None
     tags: tuple[str, ...] = ()
     description: str | None = None
@@ -329,11 +338,16 @@ def _make_param(
     raw_name: str = "",
     description: str | None = None,
     embed: bool = False,
+    cookie: bool = False,
+    quiet_gname: bool = False,
 ) -> ParamInfo:
     """The single ParamInfo constructor — and the single gname producer:
     the GraphQL argument name is the sanitized wire name, computed exactly
-    here so scan-time and schema-time can never disagree."""
-    gname = sanitize_graphql_name(name, what="argument name")
+    here so scan-time and schema-time can never disagree. ``quiet_gname``
+    suppresses the sanitization warning for the header/cookie path, where
+    a kebab-case wire name (``x-api-key`` → ``x_api_key``) is the norm, not
+    a user's odd alias."""
+    gname = sanitize_graphql_name(name, what="argument name", warn=not quiet_gname)
     return ParamInfo(
         name=name,
         annotation=annotation,
@@ -343,6 +357,7 @@ def _make_param(
         raw_name=raw_name,
         description=description,
         gname="" if gname == name else gname,
+        cookie=cookie,
     )
 
 
@@ -369,20 +384,23 @@ def _expand_query_model(model: type[BaseModel]) -> list[ParamInfo]:
     return params
 
 
-def _to_param_info(model_field: Any, *, path_param: bool = False) -> ParamInfo:
-    field_info: FieldInfo = model_field.field_info
+def _to_param_info(
+    model_field: Any, *, path_param: bool = False, cookie: bool = False, quiet_gname: bool = False
+) -> ParamInfo:
     # Request-side name: FastAPI validates against validation_alias/alias/name.
     # FastAPI's ModelField.validation_alias is str-only and .alias already
     # falls back to the field name — no AliasChoices flattening applies here.
-    required = path_param or _param_required(field_info)
+    required = path_param or _param_required(model_field.field_info)
     return _make_param(
         _mf_wire(model_field),
-        field_info.annotation,
+        model_field.field_info.annotation,
         required,
-        field_info.get_default(call_default_factory=False),
+        model_field.field_info.get_default(call_default_factory=False),
         raw_name=model_field.name,
-        description=getattr(field_info, "description", None),
-        embed=bool(getattr(field_info, "embed", False)),
+        description=getattr(model_field.field_info, "description", None),
+        embed=bool(getattr(model_field.field_info, "embed", False)),
+        cookie=cookie,
+        quiet_gname=quiet_gname,
     )
 
 
@@ -487,16 +505,59 @@ def _response_annotation(route: Any) -> Any:
 # --------------------------------------------------------------- input gates
 
 
-def _required_header_cookie_reason(flat: _FlatParams) -> str | None:
-    for p in flat.header + flat.cookie:
-        if _param_required(p.field_info):
-            return (
-                f"required header/cookie parameter "
-                f"'{_mf_wire(p)}' cannot be a GraphQL "
-                f"argument — make it optional (caller credentials ride "
-                f"passthrough_headers instead of GraphQL arguments)"
+# Header names the invoker owns on every request (and ``cookie``, which the
+# ``Cookie()`` parameters fill): a required ``Header()`` parameter named so
+# would fight the invoker's own value.
+_INVOKER_OWNED_HEADERS = frozenset({"content-type", "accept", "cookie"})
+
+
+def _header_params(
+    flat: _FlatParams, passthrough: Collection[str]
+) -> tuple[list[ParamInfo], str | None]:
+    """(bridged header/cookie params, skip reason).
+
+    Only REQUIRED scalar ``Header()`` / ``Cookie()`` parameters bridge — the
+    caller supplies them as arguments. Optional ones are omitted (the route
+    keeps its default, or the passthrough forwards the caller's value).
+    Skips, each with the fix in the text:
+    - a header the invoker owns (protocol headers, ``cookie``);
+    - a repeated header (``list[str]`` and friends): the invoker sends one
+      value per header and FastAPI reads repeats via ``getlist``;
+    - a wire name that collides with ``passthrough_headers``: two sources
+      for one header — drop it from the whitelist so the argument carries
+      it, or make the parameter optional so the forwarded value reaches it.
+    """
+    params: list[ParamInfo] = []
+    for p in (*flat.header, *flat.cookie):
+        info = p.field_info
+        if not _param_required(info):
+            continue
+        wire = _mf_wire(p)
+        is_cookie = isinstance(info, Cookie)
+        kind = "cookie" if is_cookie else "header"
+        if not is_cookie and wire.lower() in _INVOKER_OWNED_HEADERS:
+            return [], (
+                f"required header parameter '{wire}' is a header the invoker "
+                "owns on every request — make it optional, or read it from the "
+                "request in the route"
             )
-    return None
+        if get_origin(info.annotation) in (list, set, frozenset, tuple):
+            return [], (
+                f"required {kind} parameter '{wire}' is repeated "
+                f"({info.annotation}) — the bridge sends one value per "
+                "{kind}; declare a scalar type"
+            )
+        collides = "cookie" if is_cookie else wire.lower()
+        if collides in passthrough:
+            return [], (
+                f"required {kind} parameter '{wire}' collides with "
+                f"passthrough_headers ('{collides}'): remove it from "
+                "passthrough_headers so the argument carries it, or make the "
+                "parameter optional so the forwarded value reaches it"
+            )
+        param = _to_param_info(p, cookie=is_cookie, quiet_gname=True)
+        params.append(param)
+    return params, None
 
 
 def _path_model_reason(path_p: tuple[Any, ...]) -> str | None:
@@ -671,6 +732,7 @@ class RouterScanner:
         allow_mutation: bool = True,
         include_hidden: bool = False,
         exclude_deprecated: bool = False,
+        passthrough_headers: Sequence[str] | None = None,
     ) -> None:
         self._app = app
         self._include_tags = include_tags
@@ -678,6 +740,15 @@ class RouterScanner:
         self._allow_mutation = allow_mutation
         self._include_hidden = include_hidden
         self._exclude_deprecated = exclude_deprecated
+        # The deployment's forwarding whitelist, for the header-parameter
+        # collision rule (a required Header() named like a forwarded header
+        # has two sources). Same default as RouterGraphQLHandler so a
+        # standalone readiness() reflects what the handler would expose.
+        self._passthrough_headers: frozenset[str] = (
+            frozenset({"authorization"})
+            if passthrough_headers is None
+            else frozenset(h.strip().lower() for h in passthrough_headers if h.strip())
+        )
 
     def scan(
         self, types: TypeBuilder | None = None
@@ -802,8 +873,9 @@ class RouterScanner:
 
         flat = _flatten_params(route.dependant)
         response_annotation = _response_annotation(route)
+        header_params, header_reason = _header_params(flat, self._passthrough_headers)
         for reason in (
-            _required_header_cookie_reason(flat),
+            header_reason,
             _path_model_reason(flat.path),
             _mixed_query_model_reason(flat.query),
             _body_shape_reason(flat.body),
@@ -822,7 +894,7 @@ class RouterScanner:
         # lists and only logged — readiness lied, tools mode crashed on
         # the vanished domain, and same-named healthy siblings died.)
         gnames: dict[str, str] = {}
-        for plist in (path_params, query_params, body_params):
+        for plist in (path_params, query_params, body_params, header_params):
             for p_ in plist:
                 gname_ = p_.gname or p_.name
                 if gname_ in gnames:
@@ -865,6 +937,7 @@ class RouterScanner:
             path_params=tuple(path_params),
             query_params=tuple(query_params),
             body_params=tuple(body_params),
+            header_params=tuple(header_params),
             response_annotation=response_annotation,
             tags=str_tags,
             description=description,

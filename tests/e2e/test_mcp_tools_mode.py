@@ -858,3 +858,42 @@ class TestDefaultSelectionDepth:
     def test_ignored_outside_tools_mode(self):
         app, _ = self._deep_app(3)
         FastAPIMCP(app, mode="graphql", max_selection_depth=1)  # no error, no effect
+
+
+class TestHeaderArguments:
+    """Required Header()/Cookie() parameters are ordinary tool arguments
+    (issue #15): typed and required in the input schema, sent as outbound
+    headers/cookies, and the usual missing-argument error without them."""
+
+    @pytest.fixture
+    def hdr_mcp(self):
+        from tests.support.apps import header_args_app
+
+        return FastAPIMCP(header_args_app(), name="hdr", mode="tools", passthrough_headers=[])
+
+    async def test_input_schema_advertises_them_typed_and_required(self, hdr_mcp):
+        async with Client(hdr_mcp.mcp) as client:
+            tools = {t.name: t for t in await client.list_tools()}
+        pay = tools["pay"].inputSchema
+        assert pay["properties"]["idempotency_key"] == {"type": "string"}
+        assert pay["properties"]["retries"] == {"type": "integer"}
+        assert set(pay["required"]) == {"idempotency_key", "retries"}
+        assert "authorization" not in pay["properties"], "optional header stays out"
+
+    async def test_call_sends_headers_and_cookies(self, hdr_mcp):
+        async with Client(hdr_mcp.mcp) as client:
+            r = await client.call_tool("pay", {"idempotency_key": "k-9", "retries": 2})
+            data = r.structured_content["data"]
+            assert (data["idempotency_key"], data["retries"], data["authorization"]) == (
+                "k-9",
+                2,
+                None,
+            )
+            r = await client.call_tool("prefs", {"sid": "s", "theme": "dark"})
+            prefs = r.structured_content["data"]
+            assert (prefs["sid"], prefs["theme"]) == ("s", "dark")
+
+    async def test_missing_argument_is_the_usual_error(self, hdr_mcp):
+        async with Client(hdr_mcp.mcp) as client:
+            with pytest.raises(ToolError, match="missing required argument"):
+                await client.call_tool("pay", {"retries": 1})

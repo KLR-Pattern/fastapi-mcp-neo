@@ -112,13 +112,13 @@ class TestSyncEndpoint:
 class TestDependenciesAtThreeLevels:
     """G7: dependencies=[Depends(...)] injected at the route decorator, the
     APIRouter, and the app: sub-dependency params merge into the flattened
-    view, a required-header guard skips the route at any level, and a
-    401-raising guard surfaces as an HTTP_401 field error."""
+    view, a required-header guard becomes an argument at any level (the
+    caller supplies the header), and a 401-raising guard surfaces as an
+    HTTP_401 field error."""
 
     @staticmethod
     def _required_header_guard(x_key: Annotated[str, Header()]) -> str:
-        """REQUIRED header → the route skips at scan time (a GraphQL
-        argument cannot carry a header the bridge refuses to forward)."""
+        """REQUIRED header → an argument on every route that depends on it."""
         return x_key
 
     @staticmethod
@@ -129,7 +129,7 @@ class TestDependenciesAtThreeLevels:
             raise HTTPException(status_code=401, detail="bad key")
         return x_key
 
-    def test_required_header_guard_skips_at_all_three_levels(self):
+    def test_required_header_guard_bridges_at_all_three_levels(self):
         # route level
         app1 = FastAPI()
 
@@ -157,8 +157,23 @@ class TestDependenciesAtThreeLevels:
 
         for app in (app1, app2, app3):
             routes, skips = RouterScanner(app).scan()
-            assert routes == []
-            assert any("header/cookie parameter 'x-key'" in s.reason for s in skips)
+            assert skips == []
+            ([param],) = [[p.name for p in r.header_params] for r in routes]
+            assert param == "x-key"
+
+    async def test_required_header_guard_is_satisfied_by_the_argument(self, make_handler):
+        app = FastAPI(dependencies=[Depends(self._required_header_guard)])
+
+        @app.get("/c", response_model=Ok, tags=["auth"])
+        async def c() -> Ok:
+            return Ok(ok=True)
+
+        handler = make_handler(app)
+        result = await handler.execute('{ auth { c(x_key: "secret") { ok } } }')
+        assert result == {"data": {"auth": {"c": {"ok": True}}}}
+        missing = await handler.execute("{ auth { c { ok } } }")
+        message = missing["errors"][0]["message"]
+        assert "c(x_key:)" in message and "required" in message
 
     async def test_raising_guard_maps_to_http_401_field_error(self, make_handler):
         app = FastAPI()
