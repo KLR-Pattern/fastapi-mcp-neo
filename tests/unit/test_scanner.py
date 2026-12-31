@@ -77,9 +77,7 @@ class TestFiltering:
         assert "/items" in {r.path for r in routes if r.method == "POST"}  # untagged stays
 
     def test_exclude_tags_wins_over_include_tags(self):
-        routes, _ = scan(
-            scanner_app(), include_tags=["shop:*", "zzz"], exclude_tags=["zzz"]
-        )
+        routes, _ = scan(scanner_app(), include_tags=["shop:*", "zzz"], exclude_tags=["zzz"])
         assert {r.path for r in routes} == {"/items", "/items/{item_id}"}
 
 
@@ -137,11 +135,8 @@ class TestTagFiltering:
         assert {r.path for r in routes} == {"/reports", "/untagged", "/enum-tag"}
 
     def test_exclude_tags_wins_over_include_tags(self):
-        routes, _ = scan(
-            build_tagged_app(), include_tags=["iam:*"], exclude_tags=["iam:billing"]
-        )
+        routes, _ = scan(build_tagged_app(), include_tags=["iam:*"], exclude_tags=["iam:billing"])
         assert {r.path for r in routes} == {"/users"}
-
 
     def test_enum_tag_ignored(self):
         routes, _ = scan(build_tagged_app())  # no filter: enum-tag route scans fine
@@ -157,9 +152,7 @@ class TestTagFiltering:
         # POST /users is tag-filtered out before mutation gating: no skip.
         _, skips = scan(build_tagged_app(), include_tags=["iam:billing"])
         assert not any(s.method == "POST" for s in skips)
-        routes, _ = scan(
-            build_tagged_app(), include_tags=["iam:*"], allow_mutation=True
-        )
+        routes, _ = scan(build_tagged_app(), include_tags=["iam:*"], allow_mutation=True)
         assert by_field(routes, "create_user").is_mutation
 
     def test_no_tag_skip_records(self):
@@ -196,7 +189,10 @@ class TestSkips:
         routes, skips = scan(scanner_app())
         (param,) = by_field(routes, "needs_header").header_params
         assert (param.name, param.gname, param.required, param.cookie) == (
-            "x-token", "x_token", True, False
+            "x-token",
+            "x_token",
+            True,
+            False,
         )
         assert skip_reasons(skips, "/needs-header") == []
 
@@ -225,9 +221,7 @@ class TestSkips:
 
         routes, skips = scan(app, allow_mutation=True)
         assert routes == []
-        assert any(
-            "form/file parameter 'name'" in r for r in skip_reasons(skips, "/ff")
-        )
+        assert any("form/file parameter 'name'" in r for r in skip_reasons(skips, "/ff"))
 
     def test_optional_header_does_not_trigger_header_skip(self):
         # Optional headers are simply not sent; the route is skipped for its
@@ -393,8 +387,7 @@ class TestJsonFallbackNotices:
     def test_response_filter_notice(self, caplog):
         app = FastAPI()
 
-        @app.get("/sparse", response_model=ItemOut,
-                 response_model_exclude_unset=True)
+        @app.get("/sparse", response_model=ItemOut, response_model_exclude_unset=True)
         async def sparse() -> ItemOut:
             return ItemOut(id=1, name="s")
 
@@ -500,8 +493,12 @@ def build_degraded_app() -> FastAPI:
     async def untyped():
         return {"ok": True}
 
-    @app.get("/filtered", response_model=list[CatOut],
-             response_model_exclude_unset=True, tags=["iam:billing"])
+    @app.get(
+        "/filtered",
+        response_model=list[CatOut],
+        response_model_exclude_unset=True,
+        tags=["iam:billing"],
+    )
     async def filtered():
         return [CatOut(id=2)]
 
@@ -565,17 +562,13 @@ class TestReadiness:
         by_path = {b.path: b.tags for b in RouterScanner(build_tagged_app()).readiness().degraded}
         assert by_path["/untagged"] == ()
 
-        routes_scoped = RouterScanner(
-            build_tagged_app(), include_tags=["iam:billing"]
-        ).readiness()
+        routes_scoped = RouterScanner(build_tagged_app(), include_tags=["iam:billing"]).readiness()
         assert routes_scoped.ready
 
     def test_readiness_respects_filters(self):
         # Tag filtering runs before mutation gating: POST /users (iam) drops
         # silently, and /untagged (a raw-JSON bridge) is out of the whitelist.
-        report = RouterScanner(
-            build_tagged_app(), include_tags=["iam:billing"]
-        ).readiness()
+        report = RouterScanner(build_tagged_app(), include_tags=["iam:billing"]).readiness()
         assert report.ready
 
     def test_startup_notice_texts_match_report_reasons(self, caplog):
@@ -873,3 +866,99 @@ class TestHeaderParams:
     def test_old_blanket_reason_is_gone(self):
         _, skips = scan(scanner_app(), allow_mutation=True)
         assert not any("cannot be a GraphQL" in s.reason for s in skips)
+
+
+class TestResponsePlan:
+    """Routes answering something other than JSON: skipped until a response
+    codec is installed, then typed by it (#16)."""
+
+    @staticmethod
+    def app() -> FastAPI:
+        from fastapi.responses import JSONResponse, PlainTextResponse, Response
+
+        app = FastAPI()
+
+        @app.get("/plain")
+        def plain() -> PlainTextResponse:
+            return PlainTextResponse("x")  # pragma: no cover
+
+        @app.get("/bare", response_model=None)
+        def bare() -> Response:
+            return Response()  # pragma: no cover
+
+        @app.get("/json", response_model=None)
+        def json_() -> JSONResponse:
+            return JSONResponse({})  # pragma: no cover
+
+        @app.get("/str", response_class=PlainTextResponse)
+        def str_() -> str:
+            return "x"  # pragma: no cover
+
+        @app.get("/accepted", status_code=202)
+        def accepted() -> None:
+            return None  # pragma: no cover
+
+        @app.get("/items")
+        def items() -> list[ItemOut]:
+            return []  # pragma: no cover
+
+        return app
+
+    def test_without_a_codec_raw_response_routes_stay_skipped(self):
+        routes, skips = scan(self.app())
+        assert {r.path for r in routes} >= {"/str", "/accepted", "/items"}
+        assert not [r for r in routes if r.path in {"/plain", "/bare", "/json"}]
+        for path in ("/plain", "/bare", "/json"):
+            (reason,) = skip_reasons(skips, path)
+            assert "raw Response object" in reason and "response codec" in reason
+
+    def test_with_a_codec_the_codec_types_the_field(self):
+        from typing import Any
+
+        from fastapi_mcp_neo.response_codecs import RawResponse, media_responses
+
+        routes, skips = scan(self.app(), response_codec=media_responses())
+        by_path = {r.path: r for r in routes}
+        assert by_path["/plain"].response_annotation is str and by_path["/plain"].output.codec
+        assert by_path["/bare"].response_annotation is RawResponse
+        assert by_path["/json"].response_annotation is Any
+        assert (
+            by_path["/json"].output.kind.value == "any"
+        )  # raw JSON, audited as the codec's choice
+        assert (
+            "response codec bridges the declared JSONResponse"
+            in by_path["/json"].output.audit_reason
+        )
+        assert not [s for s in skips if s.path in {"/plain", "/bare", "/json"}]
+        # untouched by the codec: ordinary routes and the String field that
+        # needs no codec
+        assert by_path["/items"].response_annotation == list[ItemOut]
+        assert not by_path["/items"].output.codec
+        assert by_path["/str"].response_annotation is str and not by_path["/str"].output.codec
+
+    def test_codec_declines_leave_the_route_skipped_with_the_declaration(self):
+        from fastapi.responses import FileResponse, PlainTextResponse
+
+        class TextOnly:
+            def output_type(self, route):
+                ann = route.endpoint.__annotations__.get("return")
+                return str if ann is PlainTextResponse else None
+
+            def decode(self, route, response):  # pragma: no cover - scan-only test
+                return response.text
+
+        app = self.app()
+
+        @app.get("/file", response_model=None)
+        def file() -> FileResponse:
+            return FileResponse("x")  # pragma: no cover
+
+        routes, skips = scan(app, response_codec=TextOnly())
+        assert not [r for r in routes if r.path in {"/file", "/bare", "/json"}]
+        (reason,) = skip_reasons(skips, "/file")
+        assert reason == "response codec declined GET /file (declared FileResponse)"
+
+    def test_declared_status_code_is_recorded(self):
+        routes, _ = scan(self.app())
+        assert by_field(routes, "accepted").status_code == 202
+        assert by_field(routes, "items").status_code is None

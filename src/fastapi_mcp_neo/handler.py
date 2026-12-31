@@ -34,6 +34,7 @@ from fastapi_mcp_neo.recursive_expand import (
     unroll_exceeded,
     unroll_limit,
 )
+from fastapi_mcp_neo.response_codec import ResponseCodec
 from fastapi_mcp_neo.scanner import (
     ReadinessReport,
     RouteInfo,
@@ -66,6 +67,7 @@ class RouterGraphQLHandler:
         extra_headers: ExtraHeaders | None = None,
         custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
         form_codec: FormCodec | None = None,
+        response_codec: ResponseCodec | None = None,
     ) -> None:
         if max_depth is not None and max_depth < 1:
             raise ValueError("max_depth must be >= 1, or None to disable")
@@ -79,9 +81,11 @@ class RouterGraphQLHandler:
             max_concurrency=max_concurrency,
             custom_scalars=custom_scalars,
             form_codec=form_codec,
+            response_codec=response_codec,
         )
         self._max_depth = max_depth
         self._form_codec = form_codec
+        self._response_codec = response_codec
         self._extra_headers = extra_headers
         self._validation_rules = tuple(validation_rules) if validation_rules else ()
         self._document_cache_size = document_cache_size
@@ -118,6 +122,7 @@ class RouterGraphQLHandler:
             passthrough_headers=self._passthrough_headers,
             custom_scalars=custom_scalars,
             form_codec=form_codec,
+            response_codec=response_codec,
             exclude_deprecated=exclude_deprecated,
         ).scan(self._types)
         self._builder = SchemaBuilder(
@@ -181,6 +186,11 @@ class RouterGraphQLHandler:
     def form_codec(self) -> FormCodec | None:
         """The Form/File codec (``None``: Form routes are skipped)."""
         return self._form_codec
+
+    @property
+    def response_codec(self) -> ResponseCodec | None:
+        """The response codec (``None``: raw-Response routes are skipped)."""
+        return self._response_codec
 
     @property
     def extra_headers(self) -> ExtraHeaders | None:

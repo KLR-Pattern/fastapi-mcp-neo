@@ -128,8 +128,38 @@
   `max_request_body_bytes` to raise the MCP SDK's 4 MiB whole-request cap
   (fastmcp exposes no knob; re-wrapped on the session manager once the
   sub-app's lifespan starts — not combinable with `fastmcp_factory`).
+- **`FastAPIMCP(..., response_codec=…)` — routes answering text / files /
+  a bare `Response` through a codec hook (#16).** `-> PlainTextResponse`,
+  `FileResponse`, `JSONResponse`, a bare `Response` (and unions of them) stay
+  skipped until a `ResponseCodec` is installed — the mirror of #26's form
+  codec on the way out. `output_type(route)` gives the field its type at
+  scan time (`str`, a pydantic model, `Any` for raw JSON — or `None` to
+  leave the route skipped, naming the declaration), `decode(route, response)`
+  turns each 2xx into the field's value at call time, and a
+  `ResponseCodecError` becomes a field error with `extensions.code` +
+  details. Reference codec `fastapi_mcp_neo.response_codecs.media_responses`:
+  `text/*` → `String` with the exact body (JSON-looking text verbatim),
+  `FileResponse` / binary → `FilePayload {filename media_type size
+  data_base64}` (filename from `Content-Disposition`, sanitized — the same
+  `safe_filename` the upload codec now uses), bare `Response` / mixed union
+  → `RawResponse {status media_type text json_body file}` with exactly one
+  set, `JSONResponse` → raw JSON (audited), streaming and redirects declined
+  with that reason. Tools-mode `outputSchema` follows the field type.
 
 ### Fixed
+
+- **A route whose answer does not match its declaration is an error naming
+  both, never a mangled value *(breaking)*.** The invoker's `{"_raw": text}`
+  wrapper for non-JSON bodies is gone: it corrupted binary beyond recovery
+  (UTF-8 decoding with replacement), made a model field answer `null` with a
+  "non-nullable field" message, and made every `String` field reject its
+  calls. Now: a `String` field answered `text/*` carries the exact text;
+  anything else raises `RESPONSE_MEDIA_TYPE_MISMATCH` (extensions: `declared`,
+  `content_type`, `http_status`) with the remedy in the message. `+json`
+  media types (`application/problem+json`) are parsed as JSON. A `-> None`
+  route that attaches a body anyway still answers `true` (the declared
+  contract) instead of a serialization error. A declared `status_code`
+  (202…) is cited in the field description.
 
 - **Tools mode's default `fields` selection no longer drops deep or
   recursive fields silently (#18).** The default selection used to stop at a

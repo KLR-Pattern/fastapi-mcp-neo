@@ -29,7 +29,13 @@ from httpx import ASGITransport, AsyncClient, Response
 from opentelemetry import trace
 
 from fastapi_mcp_neo.form_codec import FormCodec, FormCodecError
-from fastapi_mcp_neo.scanner import RouteInfo
+from fastapi_mcp_neo.response_codec import (
+    ResponseCodec,
+    ResponseCodecError,
+    is_json_media_type,
+    is_text_annotation,
+)
+from fastapi_mcp_neo.scanner import OutputKind, RouteInfo
 
 logger = logging.getLogger(__name__)
 
@@ -396,6 +402,7 @@ class RouteInvoker:
         max_concurrency: int | None = 16,
         custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
         form_codec: FormCodec | None = None,
+        response_codec: ResponseCodec | None = None,
     ) -> None:
         self._app = app
         self._timeout = timeout
@@ -404,6 +411,7 @@ class RouteInvoker:
         # parse_value objects go back to the wire through serialize.
         self._custom_scalars = dict(custom_scalars or {})
         self._form_codec = form_codec
+        self._response_codec = response_codec
         if max_concurrency is not None and max_concurrency < 1:
             raise ValueError("max_concurrency must be >= 1, or None to disable")
         self._max_concurrency = max_concurrency
@@ -561,22 +569,77 @@ class RouteInvoker:
             )
         if response.status_code >= 400:
             raise _http_error(route, response)
-        if response.status_code == 204 or not response.content:
-            return None  # bodyless (204 / explicit -> None): nothing to parse
-        if "application/json" in response.headers.get("content-type", ""):
+        if route.output.kind is OutputKind.VOID:
+            # "No response body" is the DECLARED contract (-> None / 204): the
+            # field is a Boolean success flag and whatever body a route
+            # attaches anyway is not looked at — never a serialization error.
+            return None
+        if route.output.codec:
+            # The deployment's codec owns this field's value end to end.
+            if self._response_codec is None:  # pragma: no cover - scanner gates this
+                raise GQLMCPRuntimeError("response codec vanished after scan")
             try:
-                return response.json()
-            except ValueError as exc:
-                # A streaming response that raised mid-body answers 200
-                # with a truncated payload (raise_app_exceptions=False
-                # only covers pre-response failures) — surface it as a
-                # route-contextual error, never a bare JSONDecodeError.
+                return self._response_codec.decode(route, response)
+            except ResponseCodecError as exc:
                 raise GraphQLError(
-                    f"{route.method} {route.path} -> truncated response "
-                    f"body (stream failed mid-body): {exc}",
-                    extensions={"code": "INTERNAL_ERROR", "http_status": 502},
+                    f"{route.method} {route.path}: {exc}",
+                    extensions={
+                        "code": exc.code,
+                        "http_status": response.status_code,
+                        **exc.details,
+                    },
                 ) from exc
-        return {"_raw": response.text}
+        return _decode_body(route, response)
+
+
+def _declared_name(route: RouteInfo) -> str:
+    annotation = route.response_annotation
+    if annotation is Any:
+        return "no response type"
+    return getattr(annotation, "__name__", None) or str(annotation)
+
+
+def _decode_body(route: RouteInfo, response: Response) -> Any:
+    """The 2xx body of a bridge-typed field: JSON when the route answers
+    JSON, the exact text when the field is a String and the route answers
+    text — and otherwise an error naming both. Never a guess: the old
+    ``{"_raw": text}`` wrapper corrupted binary bodies (UTF-8 decoding with
+    replacement is unrecoverable) and produced a value no declared type
+    could hold — a ``null`` object with a "non-nullable field" message, or a
+    String field that rejected every call. A declared-vs-actual mismatch is
+    the route's bug; the bridge makes it visible instead of papering over it.
+    """
+    if response.status_code == 204 or not response.content:
+        return None  # bodyless: nothing to parse
+    content_type = response.headers.get("content-type", "")
+    if is_json_media_type(content_type):
+        try:
+            return response.json()
+        except ValueError as exc:
+            # A streaming response that raised mid-body answers 200
+            # with a truncated payload (raise_app_exceptions=False
+            # only covers pre-response failures) — surface it as a
+            # route-contextual error, never a bare JSONDecodeError.
+            raise GraphQLError(
+                f"{route.method} {route.path} -> truncated response "
+                f"body (stream failed mid-body): {exc}",
+                extensions={"code": "INTERNAL_ERROR", "http_status": 502},
+            ) from exc
+    base = content_type.split(";", 1)[0].strip().lower()
+    if base.startswith("text/") and is_text_annotation(route.response_annotation):
+        return response.text
+    raise GraphQLError(
+        f"{route.method} {route.path} -> {response.status_code}: declared "
+        f"{_declared_name(route)}, answered {base or 'no content type'} — return what "
+        "the declaration says, or annotate the real response class "
+        "(PlainTextResponse / FileResponse / Response) and install a response codec",
+        extensions={
+            "code": "RESPONSE_MEDIA_TYPE_MISMATCH",
+            "http_status": response.status_code,
+            "declared": _declared_name(route),
+            "content_type": base or None,
+        },
+    )
 
 
 def _http_error(route: RouteInfo, response: Response) -> GraphQLError:

@@ -6,7 +6,7 @@ module-level app instance would leak state between tests. Never bind one.
 """
 
 from enum import Enum
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import (
     Cookie,
@@ -132,14 +132,10 @@ def auth_app() -> FastAPI:
     @app.get("/probe", response_model=ProbeOut, tags=["iam"])
     async def probe(request: Request, user: str = Depends(bearer_user)) -> ProbeOut:
         """Report whether a smuggled internal header reached the route."""
-        return ProbeOut(
-            user=user, x_internal_token_seen="x-internal-token" in request.headers
-        )
+        return ProbeOut(user=user, x_internal_token_seen="x-internal-token" in request.headers)
 
     @app.post("/notes", response_model=NoteOut, tags=["iam"])
-    async def create_note(
-        payload: NoteIn, user: str = Depends(bearer_user)
-    ) -> NoteOut:
+    async def create_note(payload: NoteIn, user: str = Depends(bearer_user)) -> NoteOut:
         return NoteOut(author=user, text=payload.text)
 
     return app
@@ -366,5 +362,74 @@ def uploads_app() -> FastAPI:
     @app.post("/token")
     async def token(form: Annotated[OAuth2PasswordRequestForm, Depends()]) -> dict:
         return {"access_token": "t"}
+
+    return app
+
+
+def downloads_app(store_dir: Any = None) -> FastAPI:
+    """Routes answering something other than JSON, in the shapes the
+    response codec must tell apart: text, a file with Content-Disposition,
+    a bare Response whose shape depends on a query flag, raw JSONResponse,
+    a String field via response_class, a 202 with no body, and a stream
+    (which must be declined). With ``store_dir``, ``POST /files`` stores an
+    upload and ``GET /files/{file_id}`` serves it back — the round trip
+    with the form codec."""
+    from pathlib import Path
+
+    from fastapi.responses import (
+        FileResponse,
+        HTMLResponse,
+        JSONResponse,
+        PlainTextResponse,
+        Response,
+        StreamingResponse,
+    )
+
+    app = FastAPI()
+    state: dict[str, Any] = {"store": Path(store_dir) if store_dir else None, "next": 0}
+
+    @app.get("/notes/{name}", tags=["docs"])
+    def note(name: str) -> PlainTextResponse:
+        body = f'# {name}\n\n{{"looks": "like json"}}'
+        return PlainTextResponse(body, media_type="text/markdown")
+
+    @app.get("/files/{file_id}", response_model=None, tags=["docs"])
+    def download(file_id: int) -> FileResponse:
+        path = state["store"] / f"{file_id}.bin"
+        return FileResponse(path, media_type="application/zip", filename="report.zip")
+
+    @app.post("/files", response_model=None, tags=["docs"])
+    async def upload(payload: Annotated[bytes, File()]) -> Response:
+        state["next"] += 1
+        (state["store"] / f"{state['next']}.bin").write_bytes(payload)
+        return JSONResponse({"id": state["next"]}, status_code=201)
+
+    @app.get("/doc", response_model=None, tags=["docs"])
+    def doc(format: str = "json") -> Response:
+        if format == "text":
+            return PlainTextResponse("plain")
+        return JSONResponse({"kind": "json"})
+
+    @app.get("/report", response_model=None, tags=["docs"])
+    def report() -> JSONResponse:
+        return JSONResponse({"rows": [1, 2]})
+
+    @app.get("/page", response_class=HTMLResponse, tags=["docs"])
+    def page() -> str:
+        return "<b>hi</b>"
+
+    @app.post("/accepted", status_code=202, tags=["docs"])
+    def accepted() -> None:
+        return None
+
+    @app.get("/events", response_model=None, tags=["docs"])
+    def events() -> StreamingResponse:
+        return StreamingResponse(  # pragma: no cover - declined at scan time
+            iter([b"data: x\n\n"]), media_type="text/event-stream"
+        )
+
+    @app.get("/items", tags=["docs"])
+    def items() -> list[dict[str, int]]:
+        return [{"id": 1}]
 
     return app

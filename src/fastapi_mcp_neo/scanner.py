@@ -9,7 +9,6 @@ decides whether those skips are acceptable.
 from __future__ import annotations
 
 import fnmatch
-import inspect
 import logging
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -18,12 +17,9 @@ from typing import Any, TypeVar, get_origin
 
 from fastapi import FastAPI
 from fastapi.dependencies.models import Dependant
-from fastapi.dependencies.utils import get_typed_return_annotation
 from fastapi.params import Cookie, File, Form
-from fastapi.responses import Response
 from fastapi.routing import APIRoute
 from fastapi.security.base import SecurityBase
-from fastapi.utils import DefaultPlaceholder  # type: ignore[attr-defined]
 from graphql import GraphQLScalarType
 from pydantic import BaseModel
 from pydantic.fields import FieldInfo
@@ -32,6 +28,12 @@ from fastapi_mcp_neo.domains import domains_for
 from fastapi_mcp_neo.form_codec import FormCodec
 from fastapi_mcp_neo.markers import read_force
 from fastapi_mcp_neo.naming import field_name_for
+from fastapi_mcp_neo.response_codec import (
+    ResponseCodec,
+    declared_annotation,
+    declared_response_classes,
+    is_media_response,
+)
 from fastapi_mcp_neo.type_builder import (
     TypeBuilder,
     UnsupportedFieldTypeError,
@@ -66,6 +68,8 @@ class OutputPlan:
     kind: OutputKind
     audit_reason: str | None = None  # readiness + startup-notice text
     sdl_note: str = ""  # agent-facing description note
+    codec: bool = False  # the field's type came from the response codec: the
+    # invoker hands the response to ``decode`` instead of parsing JSON
 
     @property
     def json_scalar(self) -> bool:
@@ -170,6 +174,7 @@ class RouteInfo:
     # mode may name tools after it (``name_from="operation_id"``); the
     # GraphQL field name is always the function name.
     operation_id: str | None = None
+    status_code: int | None = None  # the declared status (202, 204, …); 200 = unset
     # Output classification computed once at scan time (_classify_output):
     # the single source the startup notice, ReadinessReport, and the SDL
     # field note all read.
@@ -248,18 +253,48 @@ def build_readiness_report(
     )
 
 
+def declared_status_code(route: Any) -> int | None:
+    """The status the route declares (``status_code=202``); ``None`` for the
+    default 200 — what the field description cites."""
+    status = getattr(route, "status_code", None)
+    return status if isinstance(status, int) and status != 200 else None
+
+
 def _classify_output(
     annotation: Any,
     response_filter: str | None,
     typevar_response: str | None,
     param_reasons: list[str],
+    *,
+    codec: bool = False,
+    declared: str = "",
 ) -> OutputPlan:
     """Classify one route's response once, at scan time. Bucket priority
     follows the audit's historical first-match order; TypeVar reasons (the
     response's own and its params') ride along as audit text in every
-    bucket, exactly as the old joined scan_degraded_reason did."""
+    bucket, exactly as the old joined scan_degraded_reason did. A
+    codec-owned annotation keeps the same buckets — only the raw-JSON text
+    differs: the route DID declare something, the codec chose raw JSON."""
     reasons = [r for r in (typevar_response, *param_reasons) if r]
     audit = "; ".join(reasons) if reasons else None
+    if codec and annotation is Any:
+        return OutputPlan(
+            OutputKind.ANY,
+            audit_reason=audit
+            or (
+                f"response codec bridges the declared {declared} as raw JSON — add a "
+                "return annotation or response_model for a structured type"
+            ),
+            sdl_note=(
+                f"Returns raw JSON (declared {declared}): no field selection. Add a "
+                "return annotation or response_model for a structured, field-selectable "
+                "type."
+            ),
+            codec=True,
+        )
+    if codec:
+        plan = _classify_output(annotation, response_filter, typevar_response, param_reasons)
+        return replace(plan, codec=True)
     if annotation is type(None):
         # A bodyless response has nothing to filter or union over — the
         # Boolean success bucket is its own contract, never a degradation.
@@ -489,22 +524,14 @@ def _body_embeds(body_params: Sequence[ParamInfo]) -> bool:
     return bool(body_params[0].embed)
 
 def _response_annotation(route: Any) -> Any:
-    response_model = route.response_model
-    # Both an explicit response_model=None (Response-returning routes) and
-    # the DefaultPlaceholder (unset) fall back to the typed return annotation.
-    if response_model is None or isinstance(response_model, DefaultPlaceholder):
-        raw = inspect.signature(route.endpoint).return_annotation
-        # `-> None` (and its string form under future-annotations) is an
-        # EXPLICIT "no response body" contract — bridged as a Boolean
-        # success field. No annotation at all still bridges, as the JSON
-        # scalar via the Any marker: available rather than skipped, and
-        # flagged in the degraded-routes startup notice so an annotation
-        # lost to refactoring stays visible.
-        if raw is None or raw == "None":
-            return type(None)
-        typed = get_typed_return_annotation(route.endpoint)
-        return Any if typed is None else typed
-    return response_model
+    """The declared response annotation, read by the seam's single reader
+    (``response_codec.declared_annotation``): ``response_model`` when set,
+    else the typed return annotation — ``type(None)`` for ``-> None`` (an
+    EXPLICIT "no body" contract, bridged as a Boolean success field) and
+    ``Any`` for no annotation at all (bridged as the JSON scalar: available
+    rather than skipped, flagged in the degraded-routes notice so an
+    annotation lost to refactoring stays visible)."""
+    return declared_annotation(route)
 
 
 # --------------------------------------------------------------- input gates
@@ -655,15 +682,48 @@ def _form_params(
     return json_fields, params, None
 
 
-def _unmappable_response_reason(response_annotation: Any) -> str | None:
-    if isinstance(response_annotation, type) and issubclass(
-        response_annotation, Response
-    ):
+def _response_plan(
+    route: Any,
+    method: str,
+    response_annotation: Any,
+    codec: ResponseCodec | None,
+) -> tuple[Any, str | None, bool, str]:
+    """Decide a route's response annotation: ``(annotation, skip_reason,
+    codec_owned, declared)``.
+
+    A route whose declaration is a ``Response`` subclass (or a union with
+    one), or whose ``response_class`` declares a non-JSON media type, has
+    no typed body to expose on its own. Without a response codec it stays
+    skipped — nothing changes for deployments that do not opt in. With one,
+    the codec's ``output_type`` IS the annotation (``None`` leaves the route
+    skipped, naming the declaration). Every other route passes through.
+    """
+    declared_classes = declared_response_classes(response_annotation)
+    declared = (
+        " | ".join(c.__name__ for c in declared_classes)
+        or getattr(response_annotation, "__name__", None)
+        or "no response type"
+    )
+    if not is_media_response(response_annotation, route.response_class):
+        return response_annotation, None, False, declared
+    if codec is None:
         return (
-            "returns a raw Response object, no typed body to expose "
-            "— return a typed model (or add response_model) instead"
+            None,
+            "returns a raw Response object, no typed body to expose — return a typed "
+            "model (or add response_model), or install a response codec "
+            "(FastAPIMCP(response_codec=...))",
+            False,
+            declared,
         )
-    return None
+    annotation = codec.output_type(route)
+    if annotation is None:
+        return (
+            None,
+            f"response codec declined {method} {route.path} (declared {declared})",
+            False,
+            declared,
+        )
+    return annotation, None, True, declared
 
 
 def _route_params(
@@ -780,10 +840,12 @@ class RouterScanner:
         passthrough_headers: Sequence[str] | None = None,
         custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
         form_codec: FormCodec | None = None,
+        response_codec: ResponseCodec | None = None,
     ) -> None:
         self._app = app
         self._custom_scalars = custom_scalars
         self._form_codec = form_codec
+        self._response_codec = response_codec
         self._include_tags = include_tags
         self._exclude_tags = exclude_tags
         self._allow_mutation = allow_mutation
@@ -921,7 +983,9 @@ class RouterScanner:
             skips.append(SkipRecord(route.path, method, reason, tags=str_tags))
 
         flat = _flatten_params(route.dependant)
-        response_annotation = _response_annotation(route)
+        response_annotation, response_reason, codec_owned, declared = _response_plan(
+            route, method, _response_annotation(route), self._response_codec
+        )
         header_params, header_reason = _header_params(flat, self._passthrough_headers)
         body_fields, form_params, form_reason = _form_params(
             flat, route, method, self._form_codec
@@ -929,10 +993,10 @@ class RouterScanner:
         for reason in (
             header_reason,
             form_reason,
+            response_reason,
             _path_model_reason(flat.path),
             _mixed_query_model_reason(flat.query),
             _body_shape_reason(tuple(body_fields)),
-            _unmappable_response_reason(response_annotation),
         ):
             if reason is not None:
                 skip(reason)
@@ -1001,8 +1065,14 @@ class RouterScanner:
             force=force,
             requires_auth=requires_auth,
             operation_id=operation_id,
+            status_code=declared_status_code(route),
             output=_classify_output(
-                response_annotation, response_filter, typevar_response, param_reasons
+                response_annotation,
+                response_filter,
+                typevar_response,
+                param_reasons,
+                codec=codec_owned,
+                declared=declared,
             ),
         )
 
