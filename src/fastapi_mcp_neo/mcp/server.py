@@ -14,6 +14,7 @@ from fastapi_mcp_neo.form_codec import FormCodec
 from fastapi_mcp_neo.handler import GQLMCPConfigError, RouterGraphQLHandler
 from fastapi_mcp_neo.mcp.tools import register_graphql_tools
 from fastapi_mcp_neo.mcp.transport import BridgeFastMCP
+from fastapi_mcp_neo.response_codec import ResponseCodec
 
 logger = logging.getLogger(__name__)
 
@@ -239,6 +240,18 @@ class FastAPIMCP:
             opt-in convention. Remember the transport caps the whole request
             body at 4 MiB by default (``mount_to(max_request_body_bytes=…)``
             raises it).
+        response_codec: Opt in to bridging routes that answer something other
+            than JSON — ``-> PlainTextResponse`` / ``FileResponse`` / a bare
+            ``Response`` (skipped otherwise). A ``ResponseCodec`` says what
+            the GraphQL field looks like (``output_type(route)``, or ``None``
+            to decline the route) and turns each 2xx response into the
+            field's value (``decode(route, response)``); its
+            ``ResponseCodecError`` becomes a structured field error. The
+            reference ``fastapi_mcp_neo.response_codecs.media_responses`` is
+            an opt-in convention (text as ``String``, files as base64, a bare
+            ``Response`` as a status/media envelope). Independently of the
+            codec, a route whose answer does not match its declaration is an
+            error naming both — never a mangled value.
     """
 
     def __init__(
@@ -268,6 +281,7 @@ class FastAPIMCP:
         fastmcp_kwargs: Mapping[str, Any] | None = None,
         fastmcp_factory: Callable[..., Any] | None = None,
         form_codec: FormCodec | None = None,
+        response_codec: ResponseCodec | None = None,
     ) -> None:
         if max_selection_depth is not None and max_selection_depth < 1:
             raise GQLMCPConfigError(
@@ -317,6 +331,7 @@ class FastAPIMCP:
             extra_headers=extra_headers,
             custom_scalars=custom_scalars,
             form_codec=form_codec,
+            response_codec=response_codec,
         )
         self._resolved_mode = self._resolve_mode(mode)
         route_count = len(self._handler.routes)

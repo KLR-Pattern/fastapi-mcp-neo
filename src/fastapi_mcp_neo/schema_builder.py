@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from http import HTTPStatus
 from typing import Any, cast
 
 from graphql import (
@@ -138,7 +139,7 @@ def _leaf_field(
     # erroring (4xx/5xx) must null only its own field, so agents composing
     # several routes in one query keep the other results. A NonNull field
     # error would null the whole response per GraphQL spec.
-    description = route.description
+    description = _with_status_note(route)
     plan = route.output
     if plan.kind is OutputKind.VOID:
         # Explicit `-> None` (204-style deletes and side-effect calls): the
@@ -188,6 +189,21 @@ def _leaf_field(
         resolve=_resolver(route, invoker, extra_headers),
         description=description,
         deprecation_reason=_deprecation_reason(route),
+    )
+
+
+def _with_status_note(route: RouteInfo) -> str | None:
+    """The field description, citing a declared non-200 status: a 202 is
+    asynchronous ("accepted, poll elsewhere") and the agent should know
+    that from the schema rather than from the absence of a body. 204 is
+    left to the VOID note, which already says "no response body"."""
+    if route.status_code is None or route.status_code == 204:
+        return route.description
+    status = route.status_code
+    return append_note(
+        route.description,
+        f"Answers {status} {HTTPStatus(status).phrase} (declared) — the call's "
+        "result is the status itself.",
     )
 
 

@@ -306,7 +306,7 @@ exposes them (`path`, `method`, `reason`) for CI assertions, and
 | query-parameter model mixed with plain params | FastAPI itself cannot serve that shape on the wire; move the plain params into the model |
 | write verbs, when you pass `allow_mutation=False` (read-only view) | writes are exposed by default; hide them with `allow_mutation=False`, or serve writes from a separate tag-filtered deployment |
 | hidden route (`include_in_schema=False`) | opt in with `include_hidden=True` |
-| returns a raw `Response` (streaming, plain text) | no typed body to expose |
+| returns a raw `Response` (`FileResponse`, `PlainTextResponse`, bare `Response`) | skipped by default — no typed body to expose; opt in with a **response codec** (see below). Streaming responses are declined either way: one request/response call cannot carry a stream |
 | response/parameter annotation with no mapping at all (`-> bytes`, a bare custom class, mixed-type `Literal`) | no per-field shape exists to degrade to — annotate with a JSON-compatible type |
 
 `include`/`exclude` globs — and `include_tags`/`exclude_tags` — also remove
@@ -854,6 +854,47 @@ class MyCodec:
 fact. The MCP SDK caps the **whole request body at 4 MiB** by default —
 about 3 MiB of raw file through base64; `mount_to(max_request_body_bytes=…)`
 raises it.
+
+### Responses that are not JSON: a response codec
+
+Routes answering text, files or a bare `Response` are skipped until you
+install a `response_codec` — the mirror of the form codec on the way out:
+the bridge exposes the seam, your codec decides what the agent receives.
+
+```python
+from fastapi_mcp_neo.response_codecs import media_responses
+
+FastAPIMCP(app, response_codec=media_responses())
+```
+
+The reference `media_responses` codec types the field by what the route
+*declares*: `text/*` (`PlainTextResponse`, `HTMLResponse`, `response_class=…`)
+becomes a `String` carrying the exact body text — JSON-looking text stays
+verbatim; `FileResponse` (or any binary media) becomes
+`FilePayload {filename media_type size data_base64}` — the same field names
+as `FilePart` on the way in, filename taken from `Content-Disposition` and
+sanitized; a bare `Response` (or a union whose members disagree) becomes
+`RawResponse {status media_type text json_body file}` — exactly one set, by
+what actually arrived; `JSONResponse` stays raw JSON. Streaming and redirect
+routes are declined with that reason in readiness. A custom codec implements
+two methods:
+
+```python
+class MyCodec:
+    def output_type(self, route) -> Any | None:   # scan time: the field's type (str / model / Any), or None to leave the route skipped
+        ...
+    def decode(self, route, response) -> Any:     # call time: the field's value; raise ResponseCodecError(code, ...)
+        ...
+```
+
+Independently of the codec, a route whose answer does not match its
+declaration is an error naming both (`RESPONSE_MEDIA_TYPE_MISMATCH`:
+"declared Item, answered text/markdown") — never a mangled value. The old
+`{"_raw": …}` wrapper corrupted binary bodies beyond recovery and made
+`String` fields reject every call. A `-> str` route answering text simply
+carries the text, codec or not. A declared `status_code=202` is cited in the
+field description ("Answers 202 Accepted") — the `Boolean` contract for
+bodyless routes is unchanged.
 
 ### Server-side headers: the `extra_headers` hook
 

@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 from fastapi import FastAPI
+from fastapi.responses import PlainTextResponse, Response
 from graphql import GraphQLError
 
 from fastapi_mcp_neo.form_codecs import FilePart, base64_uploads
@@ -23,7 +24,7 @@ from fastapi_mcp_neo.invoker import (
     filter_passthrough_headers,
     resolve_extra_headers,
 )
-from fastapi_mcp_neo.scanner import RouteInfo, RouterScanner
+from fastapi_mcp_neo.scanner import OutputKind, RouteInfo, RouterScanner
 from tests.support.models import ItemCreate, ItemOut
 
 
@@ -61,9 +62,20 @@ def build_app() -> tuple[FastAPI, list[str]]:
     return app, events
 
 
-def route_for(app, method, path):
-    routes, _ = RouterScanner(app, allow_mutation=True).scan()
+def route_for(app, method, path, **scanner_kwargs):
+    routes, _ = RouterScanner(app, allow_mutation=True, **scanner_kwargs).scan()
     return next(r for r in routes if r.method == method and r.path == path)
+
+
+class Echo:
+    """A response codec that returns a dict for a String field — plumbing
+    only: the invoker must hand the value through untouched."""
+
+    def output_type(self, route):
+        return str
+
+    def decode(self, route, response):
+        return {"media_type": response.headers.get("content-type"), "text": response.text}
 
 
 class TestBuildRequest:
@@ -346,15 +358,11 @@ class TestFilterPassthroughHeaders:
 
     def test_keeps_only_whitelisted(self):
         raw = {"Authorization": "Bearer u", "x-internal-token": "s", "accept": "*/*"}
-        assert filter_passthrough_headers(raw, ("authorization",)) == {
-            "authorization": "Bearer u"
-        }
+        assert filter_passthrough_headers(raw, ("authorization",)) == {"authorization": "Bearer u"}
 
     def test_case_insensitive_both_sides(self):
         raw = {"AUTHORIZATION": "Bearer u"}
-        assert filter_passthrough_headers(raw, ("Authorization",)) == {
-            "authorization": "Bearer u"
-        }
+        assert filter_passthrough_headers(raw, ("Authorization",)) == {"authorization": "Bearer u"}
 
     def test_empty_allowed_drops_everything(self):
         assert filter_passthrough_headers({"authorization": "Bearer u"}, ()) == {}
@@ -367,9 +375,7 @@ class TestFilterPassthroughHeaders:
         assert filtered == {"authorization": "Bearer x"}
 
     def test_custom_headers_still_forwarded(self):
-        assert filter_passthrough_headers({"X-Custom": "1"}, ["x-custom"]) == {
-            "x-custom": "1"
-        }
+        assert filter_passthrough_headers({"X-Custom": "1"}, ["x-custom"]) == {"x-custom": "1"}
 
 
 class TestRenderParamContract:
@@ -384,24 +390,154 @@ class TestRenderParamContract:
 
 
 class TestResponseBodyShapes:
-    async def test_non_json_2xx_body_wrapped_as_raw(self):
-        """A typed route that returns a bare Response (FastAPI skips
-        serialization for Response returns) serves text/plain with 200 —
-        the invoker wraps the body instead of failing to parse it."""
-        from fastapi.responses import PlainTextResponse
-
+    async def test_declared_string_answered_text_is_the_exact_text(self):
+        """A ``String`` field whose route answers text/plain carries the body
+        verbatim — the old ``{"_raw": …}`` wrapper was a value no String
+        field could hold, so the route was unusable."""
         app = FastAPI()
 
         @app.get("/text", response_model=str)
         async def text() -> str:
-            return PlainTextResponse("hello")
+            return PlainTextResponse('{"looks": "like json"}')
 
         r = route_for(app, "GET", "/text")
         invoker = RouteInvoker(app, manage_lifespan=False)
         try:
-            assert await invoker.invoke(r, {}) == {"_raw": "hello"}
+            assert await invoker.invoke(r, {}) == '{"looks": "like json"}'
         finally:
             await invoker.aclose()
+
+    async def test_declared_string_answered_json_is_parsed(self):
+        app = FastAPI()
+
+        @app.get("/quoted", response_model=str)
+        async def quoted() -> str:
+            return "hi"
+
+        r = route_for(app, "GET", "/quoted")
+        invoker = RouteInvoker(app, manage_lifespan=False)
+        try:
+            assert await invoker.invoke(r, {}) == "hi"  # not '"hi"'
+        finally:
+            await invoker.aclose()
+
+    @pytest.mark.parametrize(
+        ("annotation", "response", "declared"),
+        [
+            ("Item", PlainTextResponse("# hi"), "Item"),
+            (None, PlainTextResponse("plain"), "no response type"),
+            (None, Response(b"PK\x03\x04", media_type="application/zip"), "no response type"),
+            (None, Response(b"x"), "no response type"),  # no content type at all
+        ],
+    )
+    async def test_declared_vs_answered_mismatch_is_a_coded_error(
+        self, annotation, response, declared
+    ):
+        """A route that answers something its declaration cannot hold is the
+        route's bug: the bridge names both sides instead of mangling — the
+        old ``{"_raw": text}`` corrupted binary (U+FFFD, unrecoverable) and
+        a model over text answered ``null`` with a misleading message."""
+        from pydantic import BaseModel
+
+        class Item(BaseModel):
+            id: int
+
+        app = FastAPI()
+        declared_as = {"response_model": Item} if annotation == "Item" else {"response_model": None}
+
+        @app.get("/x", **declared_as)
+        async def x():
+            return response
+
+        r = route_for(app, "GET", "/x")
+        invoker = RouteInvoker(app, manage_lifespan=False)
+        try:
+            with pytest.raises(GraphQLError) as e:
+                await invoker.invoke(r, {})
+        finally:
+            await invoker.aclose()
+        ext = e.value.extensions
+        assert ext["code"] == "RESPONSE_MEDIA_TYPE_MISMATCH"
+        assert ext["declared"] == declared
+        assert ext["http_status"] == 200
+        assert "response codec" in e.value.message
+
+    async def test_json_suffix_media_types_are_parsed(self):
+        app = FastAPI()
+
+        @app.get("/problem")
+        async def problem():
+            return Response(b'{"type": "about:blank"}', media_type="application/problem+json")
+
+        r = route_for(app, "GET", "/problem")
+        invoker = RouteInvoker(app, manage_lifespan=False)
+        try:
+            assert await invoker.invoke(r, {}) == {"type": "about:blank"}
+        finally:
+            await invoker.aclose()
+
+    async def test_void_route_ignores_a_body(self):
+        """``-> None`` is a Boolean success field: a body attached anyway is
+        not looked at (it used to reach the JSON parser and blow up the
+        Boolean serialization)."""
+        app = FastAPI()
+
+        @app.get("/fire")
+        async def fire() -> None:
+            return PlainTextResponse("done")
+
+        r = route_for(app, "GET", "/fire")
+        assert r.output.kind is OutputKind.VOID
+        invoker = RouteInvoker(app, manage_lifespan=False)
+        try:
+            assert await invoker.invoke(r, {}) is None
+        finally:
+            await invoker.aclose()
+
+    async def test_response_codec_owns_the_field_value(self):
+        app = FastAPI()
+
+        @app.get("/doc")
+        async def doc() -> PlainTextResponse:
+            return PlainTextResponse("# title")
+
+        r = route_for(app, "GET", "/doc", response_codec=Echo())
+        assert r.output.codec and r.output.kind is OutputKind.STRUCTURED
+        invoker = RouteInvoker(app, manage_lifespan=False, response_codec=Echo())
+        try:
+            assert await invoker.invoke(r, {}) == {
+                "media_type": "text/plain; charset=utf-8",
+                "text": "# title",
+            }
+        finally:
+            await invoker.aclose()
+
+    async def test_response_codec_error_is_a_field_error(self):
+        from fastapi_mcp_neo.response_codec import ResponseCodecError
+
+        class Refuser(Echo):
+            def decode(self, route, response):
+                raise ResponseCodecError("RESPONSE_TOO_LARGE", "too big", size=9)
+
+        app = FastAPI()
+
+        @app.get("/doc")
+        async def doc() -> PlainTextResponse:
+            return PlainTextResponse("# title")
+
+        r = route_for(app, "GET", "/doc", response_codec=Refuser())
+        invoker = RouteInvoker(app, manage_lifespan=False, response_codec=Refuser())
+        try:
+            with pytest.raises(GraphQLError) as e:
+                await invoker.invoke(r, {})
+        finally:
+            await invoker.aclose()
+        assert e.value.extensions == {
+            "code": "RESPONSE_TOO_LARGE",
+            "http_status": 200,
+            "size": 9,
+        }
+        assert e.value.message == "GET /doc: too big"
 
     async def test_long_error_body_truncated(self):
         from fastapi import HTTPException

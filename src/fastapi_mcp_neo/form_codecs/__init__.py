@@ -29,7 +29,6 @@ import binascii
 import typing
 from collections.abc import Collection, Mapping
 from enum import Enum
-from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 from fastapi.params import File, Form
@@ -37,6 +36,7 @@ from fastapi.security.oauth2 import OAuth2PasswordRequestForm, OAuth2PasswordReq
 from pydantic import BaseModel
 
 from fastapi_mcp_neo.form_codec import FormCodecError, build_multipart, form_models
+from fastapi_mcp_neo.response_codec import safe_filename
 
 if TYPE_CHECKING:
     from fastapi_mcp_neo.scanner import RouteInfo
@@ -174,9 +174,11 @@ class Base64Uploads:
                 f"got {type(part).__name__}",
                 parameter=parameter,
             )
-        # filename: a bare name, never a path
-        name = PurePosixPath(filename.replace("\\", "/")).name.strip()
-        if not name or name in {".", ".."} or len(name) > self.max_filename_length:
+        # filename: a bare name fit to hand a route — the same sanitizer
+        # the download side uses (response_codec.safe_filename); unusable
+        # input is an error here rather than a fallback
+        name = safe_filename(filename, max_length=self.max_filename_length)
+        if name is None:
             raise FormCodecError(
                 "UNSAFE_FILENAME",
                 f"file parameter '{parameter}' has an unsafe filename {filename!r}",
