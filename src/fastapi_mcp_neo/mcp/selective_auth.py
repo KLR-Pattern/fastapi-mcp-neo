@@ -49,7 +49,6 @@ from typing import TYPE_CHECKING, Any
 from fastmcp.server.auth.middleware import RequireAuthMiddleware
 from starlette.routing import Route
 
-from fastapi_mcp_neo.handler import GQLMCPConfigError
 from fastapi_mcp_neo.mcp.doc_guard import leaf_index, routes_touched
 
 if TYPE_CHECKING:
@@ -130,24 +129,12 @@ def build_selective_mcp(*, is_protected: Protected, **fastmcp_kwargs: Any) -> An
 
     ``http_app()`` is the single hook every serving path goes through —
     ``run()`` builds it internally and both ``mount_to()`` flavours call it —
-    so one override covers them all. ``fastmcp_kwargs`` are the ``FastMCP``
-    constructor arguments (``name``, ``auth``, ``instructions``, and any
-    ``fastmcp_kwargs=`` the user passed)."""
-    from fastmcp import FastMCP
+    so one override covers them all (``BridgeFastMCP``). ``fastmcp_kwargs``
+    are the ``FastMCP`` constructor arguments (``name``, ``auth``,
+    ``instructions``, and any ``fastmcp_kwargs=`` the user passed)."""
+    from fastapi_mcp_neo.mcp.transport import BridgeFastMCP
 
-    class _SelectiveFastMCP(FastMCP):
-        def http_app(self, *args: Any, **kwargs: Any) -> Any:
-            app = super().http_app(*args, **kwargs)
-            if swap_auth_middleware(app, is_protected) == 0:
-                raise GQLMCPConfigError(
-                    "selective_auth: fastmcp's streamable-HTTP route no longer "
-                    "carries RequireAuthMiddleware — fastmcp's private surface "
-                    "changed. Verify the swap in mcp/selective_auth.py against "
-                    "the installed fastmcp."
-                )
-            return app
-
-    return _SelectiveFastMCP(**fastmcp_kwargs)
+    return BridgeFastMCP(gate=is_protected, **fastmcp_kwargs)
 
 
 def swap_auth_middleware(app: Any, is_protected: Protected) -> int:

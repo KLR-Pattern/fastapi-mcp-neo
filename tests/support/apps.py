@@ -8,7 +8,18 @@ module-level app instance would leak state between tests. Never bind one.
 from enum import Enum
 from typing import Annotated
 
-from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import (
+    Cookie,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
@@ -291,5 +302,69 @@ def header_args_app() -> FastAPI:
     @app.get("/locked", response_model=HeadersSeen, tags=["hdr"])
     async def locked(authorization: str = Header()) -> HeadersSeen:
         return HeadersSeen(authorization=authorization)
+
+    return app
+
+
+class UploadResult(BaseModel):
+    filename: str | None = None
+    content_type: str | None = None
+    size: int = 0
+    note: str | None = None
+    tags: list[str] = []
+    names: list[str] = []
+    path_value: str | None = None
+    query_value: int | None = None
+    tenant: str | None = None
+    authorization: str | None = None
+
+
+def uploads_app() -> FastAPI:
+    """Form()/File() routes in the shapes the codec must tell apart:
+    single file + form scalars + list field + path/query/header args,
+    a file array, an optional file, and an OAuth2 password token endpoint
+    (which must stay out of the schema by default)."""
+    from fastapi.security import OAuth2PasswordRequestForm
+
+    app = FastAPI()
+
+    @app.get("/ping", tags=["files"])
+    async def ping() -> dict:
+        return {"ok": True}
+
+    @app.post("/upload/{bucket}", response_model=UploadResult, tags=["files"])
+    async def upload(
+        bucket: str,
+        doc: Annotated[UploadFile, File(description="the document")],
+        note: Annotated[str, Form()],
+        tags: Annotated[list[str], Form()] = [],  # noqa: B006 - FastAPI idiom
+        retry: Annotated[int, Form()] = 0,
+        limit: int = 10,
+        x_tenant: str = Header(),
+        request: Request = None,  # type: ignore[assignment]
+    ) -> UploadResult:
+        return UploadResult(
+            filename=doc.filename,
+            content_type=doc.content_type,
+            size=len(await doc.read()),
+            note=note,
+            tags=tags,
+            path_value=bucket,
+            query_value=limit,
+            tenant=x_tenant,
+            authorization=request.headers.get("authorization") if request else None,
+        )
+
+    @app.post("/many", response_model=UploadResult, tags=["files"])
+    async def many(docs: list[UploadFile]) -> UploadResult:
+        return UploadResult(names=[d.filename for d in docs])
+
+    @app.post("/optional", response_model=UploadResult, tags=["files"])
+    async def optional(doc: UploadFile | None = None) -> UploadResult:
+        return UploadResult(filename=doc.filename if doc else None)
+
+    @app.post("/token")
+    async def token(form: Annotated[OAuth2PasswordRequestForm, Depends()]) -> dict:
+        return {"access_token": "t"}
 
     return app

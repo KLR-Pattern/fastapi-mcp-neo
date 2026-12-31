@@ -3,6 +3,12 @@
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 
+from fastapi_mcp_neo.form_codec import (
+    FormCodec,
+    FormCodecError,
+    build_multipart,
+    form_models,
+)
 from fastapi_mcp_neo.handler import GQLMCPConfigError, RouterGraphQLHandler
 from fastapi_mcp_neo.invoker import (
     ExtraHeaders,
@@ -45,5 +51,9 @@ __all__ = [
     "filter_passthrough_headers",
     "HeaderContext",
     "ExtraHeaders",
+    "FormCodec",
+    "FormCodecError",
+    "form_models",
+    "build_multipart",
     "__version__",
 ]

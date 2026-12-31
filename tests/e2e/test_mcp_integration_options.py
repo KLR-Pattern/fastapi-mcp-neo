@@ -79,7 +79,10 @@ class TestJsonResponse:
             "port": 9000,
             "stateless_http": True,
             "json_response": True,
+            "max_request_body_bytes": None,
         }
+        mcp.run(max_request_body_bytes=9 << 20)
+        assert captured["max_request_body_bytes"] == 9 << 20
 
     def test_http_app_is_public_and_configurable(self):
         mcp = FastAPIMCP(users_app(), name="public-http-app")

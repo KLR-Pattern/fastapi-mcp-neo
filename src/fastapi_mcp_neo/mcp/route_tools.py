@@ -340,7 +340,7 @@ def _register_field_tool(
         if errors:
             # Errors ride the MCP isError channel (raising), not the
             # structured payload — output_schema describes success only.
-            raise ToolError("; ".join(str(e.get("message", e)) for e in errors))
+            raise ToolError("; ".join(_render_error(e) for e in errors))
         data: Any = result.get("data") or {}
         for seg in domain_path:
             data = (data or {}).get(seg, {})
@@ -437,6 +437,17 @@ def _register_field_tool(
         output_schema=output_schema,
     )
     mcp.add_tool(tool)
+
+
+def _render_error(error: dict[str, Any]) -> str:
+    """One GraphQL error as the agent reads it in tools mode: the message,
+    prefixed with its code when the bridge attached one (``[HTTP_422] …``,
+    ``[INVALID_BASE64] …``) — graphql mode has the extensions, tools mode
+    only has text, and the code is the part an agent can branch on."""
+    message = str(error.get("message", error))
+    extensions = error.get("extensions") or {}
+    code = extensions.get("code")
+    return f"[{code}] {message}" if code else message
 
 
 def _sdl_type(t: GraphQLType) -> str:

@@ -301,7 +301,7 @@ exposes them (`path`, `method`, `reason`) for CI assertions, and
 
 | Condition | Why / what to do |
 |---|---|
-| `Form()` / `File()` body | MCP tool arguments are JSON; the protocol has no file channel yet (SEP-2631 draft). The route stays available over plain HTTP |
+| `Form()` / `File()` body | skipped by default — MCP tool arguments are JSON and the protocol has no file channel yet (SEP-2631 draft); that skip is also what keeps an OAuth2 password token endpoint out of the schema. Opt in with a **form codec** (see below) |
 | required header/cookie parameter | headers are not GraphQL arguments — make it optional; caller credentials ride `passthrough_headers` |
 | query-parameter model mixed with plain params | FastAPI itself cannot serve that shape on the wire; move the plain params into the model |
 | write verbs, when you pass `allow_mutation=False` (read-only view) | writes are exposed by default; hide them with `allow_mutation=False`, or serve writes from a separate tag-filtered deployment |
@@ -817,6 +817,43 @@ scopes and identities themselves; the provider verifies the token only to
 decide whether to challenge. HTTP transport only: in-memory clients bypass
 ASGI and behave as without it. `readiness().protected` counts the routes
 that will be challenged.
+
+### Form and file uploads: a codec hook
+
+Routes with `Form()` / `File()` parameters are skipped unless you install a
+`form_codec` — the bridge exposes the seam and your codec owns the format,
+the limits, and which routes may be exposed at all (by default nothing
+changes, and an `OAuth2PasswordRequestForm` token endpoint stays out).
+
+```python
+from fastapi_mcp_neo.form_codecs import base64_uploads
+
+FastAPIMCP(app, form_codec=base64_uploads(max_file_bytes=8 << 20))
+```
+
+The reference `base64_uploads` codec: `UploadFile` / `bytes`-`File()`
+parameters become a `FilePart` input object (`{filename, media_type,
+data_base64}`, `[FilePart!]` for arrays), Form scalars become ordinary typed
+arguments, and the route receives a real `multipart/form-data` request —
+path/query/header arguments and the header layers untouched. Its verdicts
+(invalid base64, oversize, unsafe filename, media type outside the allowlist)
+are field errors with a `code` in the extensions (`INVALID_BASE64`,
+`FILE_TOO_LARGE`, …) before anything is dispatched; tools-mode error text
+carries the code too. A custom codec implements two methods:
+
+```python
+class MyCodec:
+    def argument_type(self, route, param) -> Any | None:   # scan time: the GraphQL type, or None to decline the route
+        ...
+    def encode(self, route, kwargs) -> tuple[bytes, str]:   # call time: (body, content_type); raise FormCodecError(code, ...)
+        ...
+```
+
+`form_models(route)` lists the Form-model dependencies in a route's tree
+(`OAuth2PasswordRequestForm` and friends) so a codec can refuse them by
+fact. The MCP SDK caps the **whole request body at 4 MiB** by default —
+about 3 MiB of raw file through base64; `mount_to(max_request_body_bytes=…)`
+raises it.
 
 ### Server-side headers: the `extra_headers` hook
 

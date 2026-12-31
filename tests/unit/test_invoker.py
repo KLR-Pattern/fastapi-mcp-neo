@@ -13,6 +13,7 @@ import pytest
 from fastapi import FastAPI
 from graphql import GraphQLError
 
+from fastapi_mcp_neo.form_codecs import FilePart, base64_uploads
 from fastapi_mcp_neo.invoker import (
     GQLMCPRuntimeError,
     HeaderContext,
@@ -164,6 +165,65 @@ class TestBuildRequestHeaders:
             GraphQLError, match="Missing required header parameter 'idempotency-key'"
         ):
             build_request(r, {"retries": 1})
+
+
+class TestBuildRequestFormCodec:
+    """A form route's body is the codec's: raw content + its content type,
+    no JSON body, FormCodecError → a field error with the codec's code and
+    details, everything else (path/query/header args, header layers) as for
+    any other route."""
+
+    @staticmethod
+    def _route(path: str = "/upload/{bucket}") -> RouteInfo:
+        from tests.support.apps import uploads_app
+
+        routes, skips = RouterScanner(
+            uploads_app(), allow_mutation=True, form_codec=base64_uploads(), passthrough_headers=[]
+        ).scan()
+        assert "/upload/{bucket}" not in {s_.path for s_ in skips}  # the token route is: by design
+        return next(r for r in routes if r.path == path)
+
+    def test_body_is_the_codec_s(self):
+        r = self._route()
+        doc = FilePart(filename="a.txt", data_base64="aGVsbG8=")
+        plan = build_request(
+            r,
+            {"bucket": "b", "doc": doc, "note": "n", "x-tenant": "t"},
+            {"authorization": "Bearer x"},
+            form_codec=base64_uploads(),
+        )
+        assert plan.json_body is None
+        assert plan.content_type.startswith("multipart/form-data; boundary=")
+        assert plan.headers["content-type"] == plan.content_type
+        assert plan.path == "/upload/b" and plan.params == (("limit", "10"),)
+        assert plan.headers["x-tenant"] == "t"
+        assert plan.headers["authorization"] == "Bearer x"
+
+    def test_codec_error_is_a_field_error_with_code_and_details(self):
+        r = self._route()
+        with pytest.raises(GraphQLError) as info:
+            build_request(
+                r,
+                {"bucket": "b", "doc": FilePart(filename="a", data_base64="!!"), "note": "n"},
+                form_codec=base64_uploads(),
+            )
+        assert info.value.extensions == {"code": "INVALID_BASE64", "parameter": "doc"}
+
+    def test_codec_breaking_the_protocol_is_bad_encoding(self):
+        r = self._route()
+
+        class Broken:
+            def encode(self, route, kwargs):
+                return "text", None
+
+        with pytest.raises(GraphQLError) as info:
+            build_request(r, {"bucket": "b", "note": "n"}, form_codec=Broken())
+        assert info.value.extensions["code"] == "BAD_ENCODING"
+
+    def test_without_a_codec_a_form_route_is_a_runtime_error(self):
+        r = self._route()
+        with pytest.raises(GQLMCPRuntimeError, match="no form codec"):
+            build_request(r, {"bucket": "b", "note": "n"})
 
 
 class TestLifecycle:
