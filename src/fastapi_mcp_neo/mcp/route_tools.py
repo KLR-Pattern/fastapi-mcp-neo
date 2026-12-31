@@ -262,7 +262,7 @@ def _register_field_tool(
     mcp: Any,
     handler: RouterGraphQLHandler,
     *,
-    route: "RouteInfo",
+    route: RouteInfo,
     domain_path: tuple[str, ...],
     field: Any,
     field_name: str,

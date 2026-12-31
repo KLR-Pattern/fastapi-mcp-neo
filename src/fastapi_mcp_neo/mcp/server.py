@@ -335,11 +335,11 @@ class FastAPIMCP:
         fastmcp_factory: Callable[..., Any] | None = None,
         form_codec: FormCodec | None = None,
         response_codec: ResponseCodec | None = None,
-        error_mapper: "ErrorMapper | None" = None,
+        error_mapper: ErrorMapper | None = None,
         max_error_body_bytes: int | None = 500,
         max_response_bytes: int | None = None,
         errors_as_tool_error: bool = False,
-        result_envelope: "ResultEnvelope" = "data",
+        result_envelope: ResultEnvelope = "data",
         openapi_extra_filter: Callable[[Mapping[str, Any]], bool] | None = None,
     ) -> None:
         if max_selection_depth is not None and max_selection_depth < 1:
