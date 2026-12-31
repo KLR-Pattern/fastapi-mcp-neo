@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.21.0 (2026-12-31)
 
 ### Added
 
@@ -40,18 +40,19 @@
   `RouterGraphQLHandler(..., error_mapper=hook)` takes
   `(RouteError) -> MappedError | None` (sync or async): the default mapping
   keeps today's `METHOD /path -> status: body` field error with
-  `code=HTTP_<status>` + `http_status`, now including 3xx responses (they
-  used to fall through the 2xx decoder); timeouts are `TIMEOUT` (504),
+  `code=HTTP_<status>` + `http_status`; 3xx responses now also report an
+  error *(breaking)* instead of falling through to the 2xx decoder.
+  Timeouts are `TIMEOUT` (504),
   transport failures `TRANSPORT_ERROR`, and form/response-codec errors and
   pre-dispatch failures reach the mapper with their own code/details.
   `RouteError` carries the route, code, status, decoded/sanitized body,
   headers and prior details; a raising or malformed mapper fails that field
   only (`ERROR_MAPPER_FAILED`). `max_error_body_bytes` (default 500,
   `None` unlimited) replaces the hard-coded 500-char truncation.
-  `max_response_bytes` caps any route response body while streaming —
-  declared `content-length` over the cap fails before reading, a streamed
-  body fails as soon as it crosses the cap — surfacing
-  `RESPONSE_TOO_LARGE` + `limit` and never partial content.
+  `max_response_bytes` rejects oversized route responses with
+  `RESPONSE_TOO_LARGE` + `limit`, without returning partial content.
+  This is a result-size limit, not a memory limit for the wrapped ASGI app
+  or the in-process HTTP transport.
   `errors_as_tool_error=True` makes `graphql`/`progressive` MCP tools raise
   fastmcp's `ToolError` on validation or field errors (`isError=true`)
   instead of returning the success envelope; the default stays compatible.
