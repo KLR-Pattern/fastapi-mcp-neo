@@ -28,6 +28,7 @@ from fastapi_mcp_neo.domains import domains_for
 from fastapi_mcp_neo.form_codec import FormCodec
 from fastapi_mcp_neo.markers import read_force
 from fastapi_mcp_neo.naming import field_name_for
+from fastapi_mcp_neo.policy import TOOL_ANNOTATION_KEYS, RoutePolicy, RoutePolicyFn
 from fastapi_mcp_neo.response_codec import (
     ResponseCodec,
     declared_annotation,
@@ -231,6 +232,11 @@ class RouteInfo:
     # ``openapi_extra``. Generic metadata only: the bridge never interprets
     # a key — ``openapi_extra_filter`` or a later policy hook does.
     openapi_extra: Mapping[str, Any] = field(default_factory=dict)
+    # Applied from the deployment's ``route_policy`` callback (None = default).
+    # tools mode reads these; description is replaced directly on RouteInfo.
+    tool_name_override: str | None = None
+    tool_annotations: Mapping[str, Any] | None = None
+    tool_meta: Mapping[str, Any] | None = None
     status_code: int | None = None  # the declared status (202, 204, …); 200 = unset
     # Output classification computed once at scan time (_classify_output):
     # the single source the startup notice, ReadinessReport, and the SDL
@@ -919,13 +925,24 @@ class RouterScanner:
         form_codec: FormCodec | None = None,
         response_codec: ResponseCodec | None = None,
         openapi_extra_filter: Callable[[Mapping[str, Any]], bool] | None = None,
+        route_policy: RoutePolicyFn | None = None,
     ) -> None:
         if openapi_extra_filter is not None and not callable(openapi_extra_filter):
             raise TypeError(
                 "openapi_extra_filter must be callable (openapi_extra) -> bool"
             )
+        if route_policy is not None and not callable(route_policy):
+            raise TypeError("route_policy must be callable (RouteInfo) -> RoutePolicy | None")
+        if route_policy is not None and openapi_extra_filter is not None:
+            raise ValueError(
+                "route_policy and openapi_extra_filter cannot be combined: "
+                "openapi_extra_filter is the narrow exposure-only predicate; "
+                "route_policy is the unified per-route policy (return "
+                "RoutePolicy(expose=False) for exclusion)"
+            )
         self._app = app
         self._openapi_extra_filter = openapi_extra_filter
+        self._route_policy = route_policy
         self._custom_scalars = custom_scalars
         self._form_codec = form_codec
         self._response_codec = response_codec
@@ -1031,7 +1048,9 @@ class RouterScanner:
                 r, method, types, skips, force, openapi_extra
             )
             if route_info is not None:
-                routes.append(route_info)
+                route_info = self._apply_route_policy(route_info, skips)
+                if route_info is not None:
+                    routes.append(route_info)
 
         if skips:
             rendered = "; ".join(f"{s.method} {s.path}: {s.reason}" for s in skips)
@@ -1063,6 +1082,87 @@ class RouterScanner:
                 rendered,
             )
         return routes, skips
+
+    def _apply_route_policy(
+        self, route_info: RouteInfo, skips: list[SkipRecord]
+    ) -> RouteInfo | None:
+        """Run the deployment's ``route_policy`` callback for one built route.
+
+        Applied after the hard capability gates (tag/hidden/deprecated/
+        allow_mutation) and route-shape checks; ``expose=False`` records a
+        skip; returned metadata is folded into the frozen RouteInfo."""
+        if self._route_policy is None:
+            return route_info
+        try:
+            policy = self._route_policy(route_info)
+        except Exception as exc:
+            raise ValueError(
+                f"route_policy failed for {route_info.method} {route_info.path}: {exc}"
+            ) from exc
+        if policy is None:
+            return route_info
+        if not isinstance(policy, RoutePolicy):
+            raise ValueError(
+                f"route_policy for {route_info.method} {route_info.path} returned "
+                f"{type(policy).__name__}, expected RoutePolicy or None"
+            )
+        if policy.expose is False:
+            skips.append(
+                SkipRecord(
+                    route_info.path,
+                    route_info.method,
+                    "excluded by route_policy",
+                    tags=route_info.tags,
+                )
+            )
+            return None
+        updates: dict[str, Any] = {}
+        if policy.description is not None:
+            if not isinstance(policy.description, str):
+                raise ValueError(
+                    f"route_policy for {route_info.method} {route_info.path}: "
+                    "description must be a string"
+                )
+            updates["description"] = policy.description
+        if policy.tool_name is not None:
+            if not isinstance(policy.tool_name, str) or not policy.tool_name.strip():
+                raise ValueError(
+                    f"route_policy for {route_info.method} {route_info.path}: "
+                    "tool_name must be a non-empty string"
+                )
+            updates["tool_name_override"] = policy.tool_name.strip()
+        if policy.annotations is not None:
+            if not isinstance(policy.annotations, Mapping):
+                raise ValueError(
+                    f"route_policy for {route_info.method} {route_info.path}: "
+                    "annotations must be a mapping"
+                )
+            unknown = set(policy.annotations) - TOOL_ANNOTATION_KEYS
+            if unknown:
+                raise ValueError(
+                    f"route_policy for {route_info.method} {route_info.path}: "
+                    f"unknown annotation field(s) {sorted(unknown)}; expected "
+                    f"{sorted(TOOL_ANNOTATION_KEYS)}"
+                )
+            for key, value in policy.annotations.items():
+                if key == "title":
+                    ok = value is None or isinstance(value, str)
+                else:
+                    ok = isinstance(value, bool)
+                if not ok:
+                    raise ValueError(
+                        f"route_policy for {route_info.method} {route_info.path}: "
+                        f"annotation {key!r} has invalid value {value!r}"
+                    )
+            updates["tool_annotations"] = dict(policy.annotations)
+        if policy.meta is not None:
+            if not isinstance(policy.meta, Mapping):
+                raise ValueError(
+                    f"route_policy for {route_info.method} {route_info.path}: "
+                    "meta must be a mapping"
+                )
+            updates["tool_meta"] = dict(policy.meta)
+        return replace(route_info, **updates) if updates else route_info
 
     def readiness(self) -> ReadinessReport:
         """Scan and classify without building anything else — the same audit

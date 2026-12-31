@@ -22,6 +22,7 @@ from fastapi_mcp_neo.invoker import (
 from fastapi_mcp_neo.markers import mcp_mutation, mcp_query
 from fastapi_mcp_neo.mcp.errors import GQLMCPErrors
 from fastapi_mcp_neo.mcp.server import FastAPIMCP
+from fastapi_mcp_neo.policy import RoutePolicy, RoutePolicyFn
 from fastapi_mcp_neo.response_codec import (
     ResponseCodec,
     ResponseCodecError,
@@ -63,6 +64,8 @@ __all__ = [
     "RouteError",
     "MappedError",
     "ErrorMapper",
+    "RoutePolicy",
+    "RoutePolicyFn",
     "FormCodec",
     "FormCodecError",
     "form_models",

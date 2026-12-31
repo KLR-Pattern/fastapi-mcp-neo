@@ -4,6 +4,28 @@
 
 ### Added
 
+- **Unified per-route `route_policy` port (exposure + metadata).**
+  `FastAPIMCP(..., route_policy=callback)` / `RouterGraphQLHandler` /
+  `RouterScanner` call a deployment-side `(RouteInfo) -> RoutePolicy | None`
+  once per candidate route at construction. `RouteInfo` carries the merged
+  `openapi_extra` (route + root OpenAPI document), so the deployment adapter
+  interprets its own markers; the bridge only applies generic decisions:
+  `expose=False` excludes the route with a recorded skip (`excluded by
+  route_policy` in `readiness()`), `tool_name` overrides the tools-mode base
+  name before the collision ladder, `description` replaces the GraphQL/tool
+  description, `annotations` overlays MCP `ToolAnnotations` fields on the
+  method-derived defaults, and `meta` passes through verbatim to the tool's
+  MCP `meta`. Returning `None` changes nothing; a raising callback or
+  invalid return/field fails construction naming the route. Hard capability
+  gates (tag/hidden/deprecated/`allow_mutation`) still run first and the
+  policy cannot resurrect their exclusions. Mutually exclusive with
+  `openapi_extra_filter` (the narrow exposure-only predicate) —
+  `GQLMCPConfigError` if both are passed. `RoutePolicy` / `RoutePolicyFn`
+  are exported. Tests include a baseline fixture mirroring the current
+  knowledge-backend `openapi_extra` marker shape (exposure EXCLUDED,
+  assistant policy enum, confirmation-required bool, authz metadata, plus
+  root `app.openapi()` post-processing), with the adapter living in the
+  test/deployment side.
 - **MCP-native error semantics, configurable result envelope and response
   size limit (#17).** `FastAPIMCP(..., error_mapper=hook)` /
   `RouterGraphQLHandler(..., error_mapper=hook)` takes

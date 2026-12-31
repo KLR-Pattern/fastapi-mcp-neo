@@ -451,12 +451,27 @@ def _register_field_tool(
     # (fastmcp's to_mcp_tool ALWAYS fills title via _default_title(name)
     # and meta via get_meta() on the wire — no None path; that ~9 tok/tool
     # is framework tax, not removable without fighting the converter.)
+    base_annotations = DESTRUCTIVE if is_mutation else READ_ONLY
+    if route.tool_annotations:
+        from mcp.types import ToolAnnotations
+
+        payload = base_annotations.model_dump()
+        payload.update(route.tool_annotations)
+        try:
+            tool_annotations = ToolAnnotations(**payload)
+        except Exception as exc:  # pragma: no cover - scanner validated the shape
+            raise GQLMCPConfigError(
+                f"invalid route_policy annotations for {route.method} {route.path}: {exc}"
+            ) from exc
+    else:
+        tool_annotations = base_annotations
     tool = FunctionTool(
         fn=fn,
         name=tool_name or field_name,
         description=description,
         parameters=input_schema,
-        annotations=DESTRUCTIVE if is_mutation else READ_ONLY,
+        annotations=tool_annotations,
+        meta=dict(route.tool_meta) if route.tool_meta else None,
         output_schema=output_schema,
     )
     mcp.add_tool(tool)
@@ -655,7 +670,11 @@ def plan_route_tools(
             continue
         entries.append((route, field, domain_path))
 
-    names = _resolve_tool_names(entries, tool_name_strategy(name_from))
+    base_strategy = tool_name_strategy(name_from)
+    names = _resolve_tool_names(
+        entries,
+        lambda route: route.tool_name_override or base_strategy(route),
+    )
     return [
         (route, field, domain_path, name)
         for (route, field, domain_path), name in zip(entries, names, strict=False)

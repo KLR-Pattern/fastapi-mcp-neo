@@ -33,6 +33,7 @@ from fastapi_mcp_neo.invoker import (
     InvocationContext,
     RouteInvoker,
 )
+from fastapi_mcp_neo.policy import RoutePolicyFn
 from fastapi_mcp_neo.recursive_expand import (
     expand_recursive_chains,
     recursive_edges,
@@ -77,6 +78,7 @@ class RouterGraphQLHandler:
         max_error_body_bytes: int | None = 500,
         max_response_bytes: int | None = None,
         openapi_extra_filter: Callable[[Mapping[str, Any]], bool] | None = None,
+        route_policy: RoutePolicyFn | None = None,
     ) -> None:
         if max_depth is not None and max_depth < 1:
             raise ValueError("max_depth must be >= 1, or None to disable")
@@ -89,6 +91,14 @@ class RouterGraphQLHandler:
         if openapi_extra_filter is not None and not callable(openapi_extra_filter):
             raise TypeError(
                 "openapi_extra_filter must be callable (openapi_extra) -> bool"
+            )
+        if route_policy is not None and not callable(route_policy):
+            raise TypeError("route_policy must be callable (RouteInfo) -> RoutePolicy | None")
+        if route_policy is not None and openapi_extra_filter is not None:
+            raise GQLMCPConfigError(
+                "route_policy and openapi_extra_filter cannot be combined: "
+                "route_policy is the unified per-route policy "
+                "(return RoutePolicy(expose=False) for exclusion)"
             )
         self._invoker = RouteInvoker(
             app,
@@ -105,6 +115,7 @@ class RouterGraphQLHandler:
         self._form_codec = form_codec
         self._response_codec = response_codec
         self._extra_headers = extra_headers
+        self._route_policy = route_policy
         self._validation_rules = tuple(validation_rules) if validation_rules else ()
         self._document_cache_size = document_cache_size
         # (query string) -> (document | None, validation errors, stamped) —
@@ -143,6 +154,7 @@ class RouterGraphQLHandler:
             response_codec=response_codec,
             exclude_deprecated=exclude_deprecated,
             openapi_extra_filter=openapi_extra_filter,
+            route_policy=route_policy,
         ).scan(self._types)
         self._builder = SchemaBuilder(
             routes, self._invoker, self._types, extra_headers=extra_headers
@@ -220,6 +232,11 @@ class RouterGraphQLHandler:
     def error_mapper(self) -> ErrorMapper | None:
         """The route-error mapping hook (``None``: default mapping)."""
         return self._invoker.error_mapper
+
+    @property
+    def route_policy(self) -> RoutePolicyFn | None:
+        """The per-route policy callback (``None``: no policy)."""
+        return self._route_policy
 
     @property
     def passthrough_headers(self) -> tuple[str, ...]:

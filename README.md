@@ -926,6 +926,31 @@ predicate `(extra) -> bool` to exclude routes declared hidden by your
 markers (`excluded by openapi_extra_filter` in `readiness()`), without
 hardcoding marker names in the library.
 
+For per-route exposure *and* metadata, use the unified `route_policy` port —
+a deployment-side adapter `(RouteInfo) -> RoutePolicy | None`:
+
+```python
+from fastapi_mcp_neo import RoutePolicy
+
+def my_route_policy(route):
+    extra = route.openapi_extra
+    if extra.get("x-my-exposure") == "EXCLUDED":
+        return RoutePolicy(expose=False)
+    return RoutePolicy(
+        description=extra.get("x-my-summary"),
+        annotations={"destructiveHint": route.method != "GET"},
+        meta={"policy": extra.get("x-my-policy")},
+    )
+
+FastAPIMCP(app, route_policy=my_route_policy)
+```
+
+`tool_name` overrides the tools-mode base name before the collision ladder;
+`annotations` overlays MCP `ToolAnnotations` fields on the method-derived
+defaults; `meta` passes through to the MCP tool's `meta`. `expose=False`
+records `excluded by route_policy` in `readiness()`. `route_policy` and
+`openapi_extra_filter` are mutually exclusive.
+
 ### Server-side headers: the `extra_headers` hook
 
 `passthrough_headers` is the *untrusted* side of the header boundary: a

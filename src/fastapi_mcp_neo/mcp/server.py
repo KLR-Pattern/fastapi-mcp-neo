@@ -29,6 +29,7 @@ TOOLS_THRESHOLD = 50
 if TYPE_CHECKING:
     from fastapi_mcp_neo.invoker import ErrorMapper, ExtraHeaders
     from fastapi_mcp_neo.mcp.route_tools import NameFrom, ResultEnvelope
+    from fastapi_mcp_neo.policy import RoutePolicyFn
 
 # Default initialize-time guidance for tools mode (user-supplied
 # instructions win): measured agent behavior is to omit optional
@@ -305,6 +306,21 @@ class FastAPIMCP:
             (``excluded by openapi_extra_filter``), visible in readiness();
             the predicate raising fails construction with the route named.
             Metadata is also available on ``RouteInfo.openapi_extra``.
+        route_policy: The unified per-route policy port,
+            ``(RouteInfo) -> RoutePolicy | None`` (sync; called once per
+            candidate route at construction). The callback lives on the
+            deployment side and is the only place that knows application
+            ``openapi_extra`` marker names/values — the bridge applies only
+            the generic decisions: ``expose=False`` excludes the route
+            (recorded in ``readiness()`` as ``excluded by route_policy``),
+            ``tool_name`` overrides the tools-mode base name before the
+            collision ladder, ``description`` replaces the GraphQL/tool
+            description, ``annotations`` overlays MCP ``ToolAnnotations``
+            fields on the method-derived defaults, and ``meta`` is passed
+            through to the MCP tool's ``meta``. ``None`` keeps every
+            default. Cannot be combined with ``openapi_extra_filter``
+            (the narrow exposure-only predicate) — passing both raises
+            ``GQLMCPConfigError``.
     """
 
     def __init__(
@@ -341,6 +357,7 @@ class FastAPIMCP:
         errors_as_tool_error: bool = False,
         result_envelope: ResultEnvelope = "data",
         openapi_extra_filter: Callable[[Mapping[str, Any]], bool] | None = None,
+        route_policy: RoutePolicyFn | None = None,
     ) -> None:
         if max_selection_depth is not None and max_selection_depth < 1:
             raise GQLMCPConfigError(
@@ -402,6 +419,7 @@ class FastAPIMCP:
             max_error_body_bytes=max_error_body_bytes,
             max_response_bytes=max_response_bytes,
             openapi_extra_filter=openapi_extra_filter,
+            route_policy=route_policy,
         )
         self._resolved_mode = self._resolve_mode(mode)
         route_count = len(self._handler.routes)
