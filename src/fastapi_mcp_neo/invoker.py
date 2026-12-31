@@ -28,6 +28,7 @@ from graphql import GraphQLError, GraphQLScalarType
 from httpx import ASGITransport, AsyncClient, Response
 from opentelemetry import trace
 
+from fastapi_mcp_neo.form_codec import FormCodec, FormCodecError
 from fastapi_mcp_neo.scanner import RouteInfo
 
 logger = logging.getLogger(__name__)
@@ -67,6 +68,10 @@ class RequestPlan:
     params: tuple[tuple[str, str], ...]
     json_body: Any
     headers: dict[str, str]
+    # A form codec's body (multipart, …): raw bytes with their own content
+    # type; the invoker sends them verbatim and sets no content-type of its own.
+    content: bytes | None = None
+    content_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -187,6 +192,7 @@ def build_request(
     kwargs: Mapping[str, Any],
     extra_headers: Mapping[str, str] | None = None,
     custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
+    form_codec: FormCodec | None = None,
 ) -> RequestPlan:
     """Translate GraphQL resolver kwargs into an HTTP request plan."""
     path_values: dict[str, Any] = {}
@@ -251,8 +257,33 @@ def build_request(
         # gets the same wire conversion here.
         json_body = _json_safe(json_body, custom_scalars)
 
+    content: bytes | None = None
+    content_type: str | None = None
+    if route.form_params:
+        # Form/File route: the codec owns the body AND the content type
+        # (multipart boundary, or whatever format it chose). Path, query,
+        # header parameters and the header layers below are still the
+        # bridge's. A FormCodecError never reaches the route.
+        if form_codec is None:  # pragma: no cover - scanner gates this at scan time
+            raise GQLMCPRuntimeError(
+                f"{route.method} {route.path} has form parameters but no form codec"
+            )
+        try:
+            content, content_type = form_codec.encode(route, kwargs)
+        except FormCodecError as exc:
+            raise GraphQLError(str(exc), extensions={"code": exc.code, **exc.details}) from exc
+        if not isinstance(content, bytes) or not isinstance(content_type, str) or not content_type:
+            # the codec broke the Protocol, not the caller's data
+            raise GraphQLError(
+                f"form codec for {route.method} {route.path} returned "
+                f"{type(content).__name__} with content type {content_type!r}; "
+                "expected (bytes, str)",
+                extensions={"code": "BAD_ENCODING"},
+            )
     headers = dict(_BASE_HEADERS)
-    if json_body is not None:
+    if content is not None:
+        headers["content-type"] = str(content_type)  # validated non-empty above
+    elif json_body is not None:
         headers["content-type"] = "application/json"
     # Required Header()/Cookie() parameters — the caller's arguments become
     # outbound headers (lowercase names: HTTP field names are case-insensitive
@@ -286,8 +317,10 @@ def build_request(
         method=route.method,
         path=path,
         params=tuple(params),
-        json_body=json_body,
+        json_body=json_body if content is None else None,
         headers=headers,
+        content=content,
+        content_type=content_type,
     )
 
 
@@ -362,6 +395,7 @@ class RouteInvoker:
         manage_lifespan: bool = True,
         max_concurrency: int | None = 16,
         custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
+        form_codec: FormCodec | None = None,
     ) -> None:
         self._app = app
         self._timeout = timeout
@@ -369,6 +403,7 @@ class RouteInvoker:
         # Application scalars (the same registry the TypeBuilder got): their
         # parse_value objects go back to the wire through serialize.
         self._custom_scalars = dict(custom_scalars or {})
+        self._form_codec = form_codec
         if max_concurrency is not None and max_concurrency < 1:
             raise ValueError("max_concurrency must be >= 1, or None to disable")
         self._max_concurrency = max_concurrency
@@ -467,6 +502,7 @@ class RouteInvoker:
             kwargs,
             {str(k): str(v) for k, v in extra_headers.items()} if extra_headers else None,
             custom_scalars=self._custom_scalars,
+            form_codec=self._form_codec,
         )
         _inject_trace_context(plan.headers)
         # Sibling GraphQL fields resolve concurrently, so one wide query is a
@@ -482,6 +518,7 @@ class RouteInvoker:
                     plan.path,
                     params=list(plan.params),
                     json=plan.json_body,
+                    content=plan.content,
                     headers=plan.headers,
                 )
             async with self._semaphore:
@@ -495,6 +532,7 @@ class RouteInvoker:
                     plan.path,
                     params=list(plan.params),
                     json=plan.json_body,
+                    content=plan.content,
                     headers=plan.headers,
                 )
 

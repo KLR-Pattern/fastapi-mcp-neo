@@ -26,6 +26,7 @@ from graphql.validation import specified_rules, validate
 from opentelemetry import trace
 
 from fastapi_mcp_neo.depth_guard import parse_guarded
+from fastapi_mcp_neo.form_codec import FormCodec
 from fastapi_mcp_neo.invoker import ExtraHeaders, InvocationContext, RouteInvoker
 from fastapi_mcp_neo.recursive_expand import (
     expand_recursive_chains,
@@ -64,6 +65,7 @@ class RouterGraphQLHandler:
         document_cache_size: int = 128,
         extra_headers: ExtraHeaders | None = None,
         custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
+        form_codec: FormCodec | None = None,
     ) -> None:
         if max_depth is not None and max_depth < 1:
             raise ValueError("max_depth must be >= 1, or None to disable")
@@ -76,8 +78,10 @@ class RouterGraphQLHandler:
             timeout=request_timeout,
             max_concurrency=max_concurrency,
             custom_scalars=custom_scalars,
+            form_codec=form_codec,
         )
         self._max_depth = max_depth
+        self._form_codec = form_codec
         self._extra_headers = extra_headers
         self._validation_rules = tuple(validation_rules) if validation_rules else ()
         self._document_cache_size = document_cache_size
@@ -112,6 +116,8 @@ class RouterGraphQLHandler:
             allow_mutation=allow_mutation,
             include_hidden=include_hidden,
             passthrough_headers=self._passthrough_headers,
+            custom_scalars=custom_scalars,
+            form_codec=form_codec,
             exclude_deprecated=exclude_deprecated,
         ).scan(self._types)
         self._builder = SchemaBuilder(
@@ -170,6 +176,11 @@ class RouterGraphQLHandler:
         disabled). Tools mode derives each default selection's budget from
         it, so generated documents always fit."""
         return self._max_depth
+
+    @property
+    def form_codec(self) -> FormCodec | None:
+        """The Form/File codec (``None``: Form routes are skipped)."""
+        return self._form_codec
 
     @property
     def extra_headers(self) -> ExtraHeaders | None:

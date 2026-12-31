@@ -10,8 +10,10 @@ from fastapi import FastAPI
 from graphql import GraphQLScalarType
 
 from fastapi_mcp_neo.domains import DomainRegistry
+from fastapi_mcp_neo.form_codec import FormCodec
 from fastapi_mcp_neo.handler import GQLMCPConfigError, RouterGraphQLHandler
 from fastapi_mcp_neo.mcp.tools import register_graphql_tools
+from fastapi_mcp_neo.mcp.transport import BridgeFastMCP
 
 logger = logging.getLogger(__name__)
 
@@ -223,6 +225,20 @@ class FastAPIMCP:
             kwargs the bridge would have passed. Must return a ``FastMCP``
             instance. Not combinable with ``selective_auth`` (that gate is
             installed on the bridge's own subclass).
+        form_codec: Opt in to bridging routes with ``Form()`` / ``File()``
+            parameters (skipped otherwise — which also keeps the wrapped
+            app's OAuth token endpoint, ``OAuth2PasswordRequestForm``, out of
+            the schema). A ``FormCodec`` decides, per parameter, what the
+            GraphQL argument looks like (``argument_type(route, param)``, or
+            ``None`` to decline the route) and, per call, turns the arguments
+            into the request body (``encode(route, kwargs) -> (bytes,
+            content_type)``); its ``FormCodecError`` becomes a structured
+            field error before anything is dispatched. The bridge never
+            decides a format, a limit, or which route may be exposed — the
+            reference ``fastapi_mcp_neo.form_codecs.base64_uploads`` is an
+            opt-in convention. Remember the transport caps the whole request
+            body at 4 MiB by default (``mount_to(max_request_body_bytes=…)``
+            raises it).
     """
 
     def __init__(
@@ -251,6 +267,7 @@ class FastAPIMCP:
         custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
         fastmcp_kwargs: Mapping[str, Any] | None = None,
         fastmcp_factory: Callable[..., Any] | None = None,
+        form_codec: FormCodec | None = None,
     ) -> None:
         if max_selection_depth is not None and max_selection_depth < 1:
             raise GQLMCPConfigError(
@@ -299,6 +316,7 @@ class FastAPIMCP:
             document_cache_size=document_cache_size,
             extra_headers=extra_headers,
             custom_scalars=custom_scalars,
+            form_codec=form_codec,
         )
         self._resolved_mode = self._resolve_mode(mode)
         route_count = len(self._handler.routes)
@@ -393,7 +411,7 @@ class FastAPIMCP:
                     f"{type(mcp).__name__}"
                 )
         else:
-            mcp = FastMCP(**kwargs)
+            mcp = BridgeFastMCP(**kwargs)
         if self._resolved_mode == "tools":
             from fastapi_mcp_neo.mcp.route_tools import plan_route_tools, register_route_tools
 
@@ -435,6 +453,7 @@ class FastAPIMCP:
         port: int = 8000,
         stateless_http: bool = False,
         json_response: bool = False,
+        max_request_body_bytes: int | None = None,
     ) -> None:
         """Run the MCP server over streamable HTTP.
 
@@ -448,6 +467,8 @@ class FastAPIMCP:
         balancers, at the cost of per-request session setup.
         ``json_response=True`` answers POSTs with plain ``application/json``
         instead of SSE (GET streams and DELETE are unaffected).
+        ``max_request_body_bytes`` raises the MCP SDK's whole-request body
+        cap (4 MiB by default; see ``mount_to``).
         """
         self._mcp.run(
             transport="http",
@@ -455,7 +476,18 @@ class FastAPIMCP:
             port=port,
             stateless_http=stateless_http,
             json_response=json_response,
+            max_request_body_bytes=self._check_body_cap(max_request_body_bytes),
         )
+
+    def _check_body_cap(self, limit: int | None) -> int | None:
+        if limit is not None and self._fastmcp_factory is not None:
+            raise GQLMCPConfigError(
+                "max_request_body_bytes cannot be combined with fastmcp_factory: "
+                "the cap is raised inside the bridge's own http_app() hook, which "
+                "a custom factory bypasses. Raise it in your factory's http_app(), "
+                "or use fastmcp_kwargs instead."
+            )
+        return limit
 
     def http_app(
         self,
@@ -463,6 +495,7 @@ class FastAPIMCP:
         path: str = "/mcp",
         stateless_http: bool = False,
         json_response: bool = False,
+        max_request_body_bytes: int | None = None,
     ) -> Any:
         """The configured streamable-HTTP ASGI app (what ``mount_to`` mounts
         and ``run`` serves), for integrating it yourself. Its lifespan must
@@ -470,7 +503,10 @@ class FastAPIMCP:
         building block. ``path`` is the path the app expects to be served
         at (the internal route's path)."""
         return self._mcp.http_app(
-            path=path, stateless_http=stateless_http, json_response=json_response
+            path=path,
+            stateless_http=stateless_http,
+            json_response=json_response,
+            max_request_body_bytes=self._check_body_cap(max_request_body_bytes),
         )
 
     def lifespan(self, http_app: Any = None) -> Any:
@@ -501,6 +537,7 @@ class FastAPIMCP:
         json_response: bool = False,
         route_mode: Literal["mount", "route"] = "mount",
         compose_lifespan: bool = True,
+        max_request_body_bytes: int | None = None,
     ) -> Any:
         """Mount the MCP server into a FastAPI app (streamable HTTP).
 
@@ -542,6 +579,13 @@ class FastAPIMCP:
         fit for services that already own their 404 shape or an exact
         ``/mcp`` route of their own.
 
+        ``max_request_body_bytes`` raises the MCP SDK's cap on the WHOLE request
+        body — 4 MiB by default (``DEFAULT_MAX_REQUEST_BODY_SIZE``), which
+        bounds a base64 upload to roughly 3 MiB raw. fastmcp exposes no knob
+        for it; the bridge re-wraps the session manager's limit middleware
+        once the sub-app's lifespan has started. Not combinable with
+        ``fastmcp_factory``.
+
         ``compose_lifespan=False`` leaves the host's lifespan untouched.
         Starlette never runs a mounted app's lifespan and fastmcp's session
         manager needs one, so by default the sub-app's lifespan is chained
@@ -558,7 +602,11 @@ class FastAPIMCP:
                 "auth_at_root requires FastAPIMCP(..., auth=...) — no auth provider set"
             )
         self._prepare_host(app)
-        transport = {"stateless_http": stateless_http, "json_response": json_response}
+        transport = {
+            "stateless_http": stateless_http,
+            "json_response": json_response,
+            "max_request_body_bytes": self._check_body_cap(max_request_body_bytes),
+        }
         if auth_at_root:
             http_app = self._mcp.http_app(path=path, **transport)
             if compose_lifespan:

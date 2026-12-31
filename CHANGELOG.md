@@ -104,6 +104,30 @@
   `fastmcp.FastMCP`; `fastmcp_factory=(**kw) -> FastMCP` builds the server
   yourself (refused with `selective_auth`, whose gate lives on the bridge's
   own subclass). `FastAPIMCP.http_app()` is public.
+- **`FastAPIMCP(..., form_codec=…)` — Form/File routes through a codec hook
+  (#26).** Routes with `Form()` / `File()` parameters are still skipped by
+  default (which also keeps the wrapped app's `OAuth2PasswordRequestForm`
+  token endpoint out of the schema); a `FormCodec` opts a deployment in and
+  owns the format, the limits and the judgment: `argument_type(route, param)`
+  gives each parameter its GraphQL type at scan time (or `None` to decline
+  the route, naming the parameter), `encode(route, kwargs)` turns the
+  arguments into `(bytes, content_type)` at call time, and a `FormCodecError`
+  becomes a field error carrying `extensions.code` + details before anything
+  is dispatched. `RouteInfo.form_params` is separate from the JSON body;
+  `form_models(route)` exposes the Form-model dependencies in a route's tree
+  so a codec can refuse the token endpoint by fact. The invoker sends the
+  codec's body verbatim with its content type. Reference codec
+  `fastapi_mcp_neo.form_codecs.base64_uploads`: `FilePart` input object
+  (`[FilePart!]` for arrays), Form scalars as typed arguments, real
+  `multipart/form-data` on the wire, coded verdicts (`INVALID_BASE64`,
+  `FILE_TOO_LARGE`, `UNSAFE_FILENAME`, `UNSUPPORTED_MEDIA_TYPE`,
+  `MISSING_FILE`), OAuth token endpoint refused unless
+  `allow_oauth_token_route=True`, no size limit by default. Tools-mode error
+  text now prefixes the bridge's error code (`[HTTP_422] …`,
+  `[INVALID_BASE64] …`). `mount_to` / `run` / `http_app` take
+  `max_request_body_bytes` to raise the MCP SDK's 4 MiB whole-request cap
+  (fastmcp exposes no knob; re-wrapped on the session manager once the
+  sub-app's lifespan starts — not combinable with `fastmcp_factory`).
 
 ### Fixed
 

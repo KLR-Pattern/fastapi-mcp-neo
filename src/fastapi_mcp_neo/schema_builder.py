@@ -74,6 +74,7 @@ def _arguments(route: RouteInfo, types: TypeBuilder) -> dict[str, GraphQLArgumen
         *route.query_params,
         *route.body_params,
         *route.header_params,
+        *route.form_params,
     ):
         gname = param.gname or param.name  # sanitized when the wire name is
         # not a legal GraphQL identifier
@@ -96,6 +97,7 @@ def _resolver(route: RouteInfo, invoker: RouteInvoker, hook: ExtraHeaders | None
             *route.query_params,
             *route.body_params,
             *route.header_params,
+            *route.form_params,
         )
         if p.gname and p.gname != p.name
     }

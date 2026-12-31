@@ -29,6 +29,7 @@ from pydantic import BaseModel
 from pydantic.fields import FieldInfo
 
 from fastapi_mcp_neo.domains import domains_for
+from fastapi_mcp_neo.form_codec import FormCodec
 from fastapi_mcp_neo.markers import read_force
 from fastapi_mcp_neo.naming import field_name_for
 from fastapi_mcp_neo.type_builder import (
@@ -147,6 +148,9 @@ class RouteInfo:
     # Server-known headers (provenance, tenant) are NOT this: they belong
     # to the ``extra_headers`` hook.
     header_params: tuple[ParamInfo, ...] = ()
+    # ``Form()`` / ``File()`` parameters bridged through a ``form_codec``:
+    # typed by the codec, encoded by the codec, never part of the JSON body.
+    form_params: tuple[ParamInfo, ...] = ()
     response_annotation: Any = None
     tags: tuple[str, ...] = ()
     description: str | None = None
@@ -591,25 +595,64 @@ def _mixed_query_model_reason(query_p: tuple[Any, ...]) -> str | None:
 
 
 def _body_shape_reason(body_p: tuple[Any, ...]) -> str | None:
+    """JSON body parameters only (Form/File ones take the codec path in
+    ``_route_params``)."""
     for p in body_p:
-        # Form/File bodies are deliberately not bridged: the invoker
-        # speaks JSON, and MCP tool arguments have no file channel
-        # (SEP-2631 is the protocol-level fix, still draft). Skip must
-        # happen HERE — a Form-only scalar annotation (str/int/...) is a
-        # perfectly valid GraphQL input, so a type check would let the
-        # route through into a field that always 422s.
-        if isinstance(p.field_info, Form | File):
-            return (
-                f"form/file parameter '{_mf_wire(p)}' cannot be bridged "
-                f"(the invoker sends JSON bodies only) — the route stays "
-                f"available over plain HTTP"
-            )
         if p.field_info.annotation is None:
             return (
                 "body parameter without a typed annotation — annotate it "
                 "(e.g. payload: MyModel)"
             )
     return None
+
+
+def _form_params(
+    flat: _FlatParams, route: Any, method: str, codec: FormCodec | None
+) -> tuple[list[Any], list[ParamInfo], str | None]:
+    """(json body fields, bridged form/file ParamInfos, skip reason).
+
+    Form/File parameters bridge only through a ``form_codec``: without one
+    the route skips (and the OAuth token endpoint — ``OAuth2PasswordRequestForm``
+    is six Form fields — stays out of the schema, as it always has); with
+    one, the codec types each parameter (``argument_type``) or declines it,
+    which skips the route naming the parameter. A JSON body next to Form
+    fields is a 422 on the wire whatever the bridge does — skipped.
+    """
+    form_fields = [p for p in flat.body if isinstance(p.field_info, Form | File)]
+    if not form_fields:
+        return list(flat.body), [], None
+    json_fields = [p for p in flat.body if not isinstance(p.field_info, Form | File)]
+    first = _mf_wire(form_fields[0])
+    if json_fields:
+        return json_fields, [], (
+            f"JSON body and form/file parameter '{first}' on one route — "
+            "FastAPI answers 422 on the wire (multipart cannot carry the JSON body)"
+        )
+    if codec is None:
+        return json_fields, [], (
+            f"form/file parameter '{first}' cannot be bridged without a form codec "
+            "(the invoker sends JSON bodies only; MCP tool arguments have no file "
+            "channel) — pass form_codec=... to bridge Form()/File() routes"
+        )
+    params: list[ParamInfo] = []
+    for p in form_fields:
+        annotation = codec.argument_type(route, p)
+        if annotation is None:
+            return json_fields, [], (
+                f"form codec declined parameter '{_mf_wire(p)}' of {method} {route.path}"
+            )
+        info = p.field_info
+        params.append(
+            _make_param(
+                _mf_wire(p),
+                annotation,
+                _param_required(info),
+                info.get_default(call_default_factory=False),
+                raw_name=p.name,
+                description=getattr(info, "description", None),
+            )
+        )
+    return json_fields, params, None
 
 
 def _unmappable_response_reason(response_annotation: Any) -> str | None:
@@ -624,10 +667,11 @@ def _unmappable_response_reason(response_annotation: Any) -> str | None:
 
 
 def _route_params(
-    flat: _FlatParams,
+    flat: _FlatParams, body_fields: Sequence[Any]
 ) -> tuple[list[ParamInfo], list[ParamInfo], list[ParamInfo]]:
-    """(query, path, body) ParamInfos, with body embedding resolved here —
-    the single place a route's input plan takes shape."""
+    """(query, path, body) ParamInfos over the JSON body fields, with body
+    embedding resolved here — the single place a route's input plan takes
+    shape. Form/File fields are the codec's business (``_form_params``)."""
     q = flat.query
     query_params = (
         _expand_query_model(q[0].field_info.annotation)
@@ -637,7 +681,7 @@ def _route_params(
         else [_to_param_info(p) for p in q]
     )
     path_params = [_to_param_info(p, path_param=True) for p in flat.path]
-    body_params = [_to_param_info(p) for p in flat.body]
+    body_params = [_to_param_info(p) for p in body_fields]
     if body_params and _body_embeds(body_params):
         body_params = [replace(p, embed=True) for p in body_params]
     return query_params, path_params, body_params
@@ -735,9 +779,11 @@ class RouterScanner:
         exclude_deprecated: bool = False,
         passthrough_headers: Sequence[str] | None = None,
         custom_scalars: Mapping[Any, GraphQLScalarType] | None = None,
+        form_codec: FormCodec | None = None,
     ) -> None:
         self._app = app
         self._custom_scalars = custom_scalars
+        self._form_codec = form_codec
         self._include_tags = include_tags
         self._exclude_tags = exclude_tags
         self._allow_mutation = allow_mutation
@@ -877,18 +923,22 @@ class RouterScanner:
         flat = _flatten_params(route.dependant)
         response_annotation = _response_annotation(route)
         header_params, header_reason = _header_params(flat, self._passthrough_headers)
+        body_fields, form_params, form_reason = _form_params(
+            flat, route, method, self._form_codec
+        )
         for reason in (
             header_reason,
+            form_reason,
             _path_model_reason(flat.path),
             _mixed_query_model_reason(flat.query),
-            _body_shape_reason(flat.body),
+            _body_shape_reason(tuple(body_fields)),
             _unmappable_response_reason(response_annotation),
         ):
             if reason is not None:
                 skip(reason)
                 return None
 
-        query_params, path_params, body_params = _route_params(flat)
+        query_params, path_params, body_params = _route_params(flat, body_fields)
         # gname collision is a SCAN-time fact, decided here in the audit
         # channel: the skip lands in readiness().skips, the route leaves
         # handler.routes, and every downstream consumer (schema builder,
@@ -897,7 +947,7 @@ class RouterScanner:
         # lists and only logged — readiness lied, tools mode crashed on
         # the vanished domain, and same-named healthy siblings died.)
         gnames: dict[str, str] = {}
-        for plist in (path_params, query_params, body_params, header_params):
+        for plist in (path_params, query_params, body_params, header_params, form_params):
             for p_ in plist:
                 gname_ = p_.gname or p_.name
                 if gname_ in gnames:
@@ -918,7 +968,7 @@ class RouterScanner:
                     response_filter is not None
                     or response_annotation is type(None)
                 ),
-                params_lists=(path_params, query_params, body_params),
+                params_lists=(path_params, query_params, body_params, form_params),
             )
         except UnsupportedFieldTypeError as exc:
             skip(f"unsupported type: {exc}")
@@ -941,6 +991,7 @@ class RouterScanner:
             query_params=tuple(query_params),
             body_params=tuple(body_params),
             header_params=tuple(header_params),
+            form_params=tuple(form_params),
             response_annotation=response_annotation,
             tags=str_tags,
             description=description,
